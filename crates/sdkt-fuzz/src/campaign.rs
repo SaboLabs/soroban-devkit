@@ -192,6 +192,9 @@ fn run_campaign_inner(
     input: &CampaignInput,
     expectations: &std::collections::BTreeMap<String, Expected>,
 ) -> Result<(CampaignResult, Vec<FindingArtifact>), FuzzError> {
+    if input.cases == 0 {
+        return Err(FuzzError::InvalidConfig("cases must be greater than 0"));
+    }
     let executor = Executor::new(&input.wasm, default_config(input)?)?;
     let artifact_config = input.artifact_config();
     let (functions, mut skipped) = input.selectable();
