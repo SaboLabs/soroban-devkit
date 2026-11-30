@@ -746,6 +746,29 @@ fn call_batch_resolves_deployment_alias_and_rejects_unknown_before_rpc() {
             "Contract:  {VALID_CONTRACT} (alias @token)"
         )));
 
+    // Default JSON mode for an alias batch includes `contract`, `alias`, and nested `results`.
+    let rpc_url_json = mock_http_server("HTTP/1.1 200 OK\r\n", MOCK_SIM_OK);
+    add_mock_profile(dir.path(), &rpc_url_json);
+    let json_out = sdkt_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "call",
+            "@token",
+            "--batch",
+            batch_path.to_str().unwrap(),
+            "--network-profile",
+            "mocknet",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(json["contract"], VALID_CONTRACT);
+    assert_eq!(json["alias"], "token");
+    assert_eq!(json["results"]["balance"], "AAAAAQ==");
+
     // Unknown alias in batch mode fails before any RPC call.
     add_mock_profile(dir.path(), "http://127.0.0.1:1");
     sdkt_isolated(dir.path())

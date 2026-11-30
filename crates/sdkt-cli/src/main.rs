@@ -3950,7 +3950,16 @@ async fn run_call_batch(
     }
 
     if fmt == OutputFormat::Json {
-        println!("{}", format_batch_json(&results)?);
+        let results_json = format_batch_json(&results)?;
+        if let Some(a) = alias {
+            println!(
+                "{{\"contract\":{},\"alias\":{},\"results\":{results_json}}}",
+                serde_json::to_string(contract_id)?,
+                serde_json::to_string(a)?,
+            );
+        } else {
+            println!("{results_json}");
+        }
     } else {
         println!("Contract:  {}", format_contract_display(contract_id, alias));
         for (entry, (_, display)) in entries.iter().zip(results.iter()) {
