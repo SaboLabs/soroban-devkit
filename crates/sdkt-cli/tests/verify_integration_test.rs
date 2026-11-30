@@ -446,3 +446,134 @@ fn verify_resolves_deployment_alias_pretty_and_json() {
         .stderr(predicates::str::contains("@missing-vault"))
         .stderr(predicates::str::contains("testnet"));
 }
+
+#[test]
+fn verify_upgrade_safety_resolves_deployment_alias_pretty_and_json() {
+    use stellar_xdr::{ContractCodeEntry, ContractCodeEntryExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let contract_id = test_contract_strkey();
+    let deployments = serde_json::json!({
+        "profiles": {
+            "testnet": {
+                "vault": {
+                    "contract_id": contract_id,
+                    "wasm_hash": "11".repeat(32),
+                    "network": "testnet",
+                    "timestamp": 1
+                }
+            }
+        }
+    });
+    std::fs::write(
+        dir.path().join(".sdkt-deployments.json"),
+        serde_json::to_string_pretty(&deployments).unwrap(),
+    )
+    .unwrap();
+
+    let wasm_path = format!("{}/tests/fixtures/us_new.wasm", env!("CARGO_MANIFEST_DIR"));
+    let wasm_bytes = std::fs::read(&wasm_path).expect("read us_new.wasm fixture");
+    let on_chain: [u8; 32] = sha256_raw(&wasm_bytes);
+    let instance_key =
+        encode_ledger_key(&LedgerKeyParams::ContractData(TEST_ID_HEX.to_string())).unwrap();
+    let entry_xdr = instance_xdr(&on_chain);
+    let code_xdr = encode_ledger_entry(&LedgerEntry {
+        last_modified_ledger_seq: 1,
+        data: LedgerEntryData::ContractCode(ContractCodeEntry {
+            ext: ContractCodeEntryExt::V0,
+            hash: Hash(on_chain),
+            code: wasm_bytes.try_into().unwrap(),
+        }),
+        ext: LedgerEntryExt::V0,
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut sock) = conn else { break };
+            let request = read_rpc_request(&mut sock);
+            let body = request
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body)
+                .unwrap_or("");
+            let response = if body.contains("\"getLatestLedger\"") {
+                r#"{"jsonrpc":"2.0","id":1,"result":{"id":"mock","protocolVersion":28,"sequence":10000}}"#.to_string()
+            } else if body.contains(&instance_key) {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": { "entries": [{
+                        "key": instance_key, "xdr": entry_xdr,
+                        "lastModifiedLedgerSeq": 1, "liveUntilLedgerSeq": 12345
+                    }], "latestLedger": 10000 }
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": { "entries": [{
+                        "key": "AAAAAAAA", "xdr": code_xdr,
+                        "lastModifiedLedgerSeq": 1, "liveUntilLedgerSeq": 12345
+                    }], "latestLedger": 10000 }
+                })
+                .to_string()
+            };
+            let http_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            );
+            let _ = sock.write_all(http_response.as_bytes());
+        }
+    });
+
+    // Pretty output includes resolved ID and `(alias @vault)`.
+    let pretty = Command::cargo_bin("sdkt")
+        .unwrap()
+        .current_dir(dir.path())
+        .args([
+            "verify",
+            "--contract",
+            "@vault",
+            "--upgrade-safety",
+            "--wasm",
+            &wasm_path,
+            "--rpc-url",
+            &url,
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let pretty_str = String::from_utf8_lossy(&pretty);
+    assert!(
+        pretty_str.contains(&format!("live contract {contract_id} (alias @vault)")),
+        "expected resolved ID + alias in upgrade-safety pretty output, got: {pretty_str}"
+    );
+
+    // JSON output includes `contract_id` and `alias`.
+    let out = Command::cargo_bin("sdkt")
+        .unwrap()
+        .current_dir(dir.path())
+        .args([
+            "verify",
+            "--contract",
+            "@vault",
+            "--upgrade-safety",
+            "--wasm",
+            &wasm_path,
+            "--rpc-url",
+            &url,
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json["contract_id"], contract_id);
+    assert_eq!(json["alias"], "vault");
+}

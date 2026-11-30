@@ -3822,6 +3822,7 @@ fn format_batch_json(results: &[(String, String)]) -> Result<String, String> {
 /// object is printed.
 async fn run_call_batch(
     contract_id: &str,
+    alias: Option<&str>,
     batch_path: &str,
     fmt: OutputFormat,
     abi: Option<&String>,
@@ -3951,7 +3952,7 @@ async fn run_call_batch(
     if fmt == OutputFormat::Json {
         println!("{}", format_batch_json(&results)?);
     } else {
-        println!("Contract:  {contract_id}");
+        println!("Contract:  {}", format_contract_display(contract_id, alias));
         for (entry, (_, display)) in entries.iter().zip(results.iter()) {
             println!("== {} ==", entry.key);
             println!("Function:  {}", entry.function);
@@ -6718,6 +6719,7 @@ async fn upgrade_assurance_against_deployed(
 async fn run_upgrade_safety(
     client: &SorobanRpcClient,
     contract_id: &str,
+    alias: Option<&str>,
     candidate_bytes: &[u8],
     network: &str,
     fmt: OutputFormat,
@@ -6726,16 +6728,23 @@ async fn run_upgrade_safety(
         upgrade_assurance_against_deployed(client, contract_id, candidate_bytes, network).await?;
 
     if fmt == OutputFormat::Json {
-        println!(
-            "{}",
+        let json_str = if let Some(alias) = alias {
+            let mut output = serde_json::to_value(&verdict).map_err(|e| format!("{}", e))?;
+            output["contract_id"] = serde_json::json!(contract_id);
+            output["alias"] = serde_json::json!(alias);
+            serde_json::to_string_pretty(&output).map_err(|e| format!("{}", e))?
+        } else {
             serde_json::to_string_pretty(&verdict).map_err(|e| format!("{}", e))?
-        );
+        };
+        println!("{json_str}");
     } else {
         print_upgrade_verdict(&verdict);
         println!();
         println!(
             "Baseline: live contract {} on {} (WASM {})",
-            contract_id, network, wasm_hash
+            format_contract_display(contract_id, alias),
+            network,
+            wasm_hash
         );
     }
     Ok(())
@@ -8288,6 +8297,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         match run_upgrade_safety(
                             &client,
                             &resolved_contract.contract_id,
+                            resolved_contract.alias.as_deref(),
                             &candidate_bytes,
                             &network,
                             fmt,
@@ -12491,13 +12501,24 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
+            // Resolve network config and any @alias before batch dispatch so
+            // both batch and single-call paths resolve aliases before RPC I/O.
+            let network_config = resolve_network_config(
+                net.rpc_url.clone(),
+                net.network_passphrase.clone(),
+                net.network_profile.clone(),
+            )?;
+            let network_key = deployment_network_key(&net, &network_config.passphrase);
+            let resolved_contract = resolve_contract_ref(&contract_id, &network_key)?;
+
             // Batch mode: run every entry in FILE through the single-call
             // simulation path. `--batch` is mutually exclusive with the
             // positional FUNCTION and with --args / --args-json (enforced by
             // clap), so `function` is None here.
             if let Some(batch_path) = batch {
                 return run_call_batch(
-                    &contract_id,
+                    &resolved_contract.contract_id,
+                    resolved_contract.alias.as_deref(),
                     &batch_path,
                     fmt,
                     abi.as_ref(),
@@ -12508,15 +12529,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let function = function.expect("FUNCTION is required unless --batch is given");
-
-            // Resolve network config
-            let network_config = resolve_network_config(
-                net.rpc_url.clone(),
-                net.network_passphrase.clone(),
-                net.network_profile.clone(),
-            )?;
-            let network_key = deployment_network_key(&net, &network_config.passphrase);
-            let resolved_contract = resolve_contract_ref(&contract_id, &network_key)?;
 
             // Parse typed args into base64-encoded ScVal (reuse existing parser)
             let mut parsed_args = parse_typed_args(&args, true)?;

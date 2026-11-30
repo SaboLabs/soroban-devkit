@@ -692,3 +692,74 @@ fn call_unknown_alias_fails_before_rpc_naming_alias_and_profile() {
         .stderr(predicates::str::contains("@missing-alias"))
         .stderr(predicates::str::contains("mocknet"));
 }
+
+#[test]
+fn call_batch_resolves_deployment_alias_and_rejects_unknown_before_rpc() {
+    let dir = tempdir().unwrap();
+    let rpc_url = mock_http_server("HTTP/1.1 200 OK\r\n", MOCK_SIM_OK);
+    add_mock_profile(dir.path(), &rpc_url);
+
+    let deployments = serde_json::json!({
+        "profiles": {
+            "mocknet": {
+                "token": {
+                    "contract_id": VALID_CONTRACT,
+                    "wasm_hash": "00".repeat(32),
+                    "network": "mocknet",
+                    "timestamp": 1
+                }
+            }
+        }
+    });
+    std::fs::write(
+        dir.path().join(".sdkt-deployments.json"),
+        serde_json::to_string_pretty(&deployments).unwrap(),
+    )
+    .unwrap();
+
+    let batch_path = dir.path().join("calls.json");
+    std::fs::write(
+        &batch_path,
+        serde_json::to_string(&serde_json::json!([
+            { "function": "balance" }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Pretty mode prints resolved ID + `(alias @token)`.
+    sdkt_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "call",
+            "@token",
+            "--batch",
+            batch_path.to_str().unwrap(),
+            "--network-profile",
+            "mocknet",
+            "--format",
+            "pretty",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(format!(
+            "Contract:  {VALID_CONTRACT} (alias @token)"
+        )));
+
+    // Unknown alias in batch mode fails before any RPC call.
+    add_mock_profile(dir.path(), "http://127.0.0.1:1");
+    sdkt_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "call",
+            "@missing-batch",
+            "--batch",
+            batch_path.to_str().unwrap(),
+            "--network-profile",
+            "mocknet",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("@missing-batch"))
+        .stderr(predicates::str::contains("mocknet"));
+}
