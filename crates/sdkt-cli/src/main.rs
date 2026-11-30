@@ -908,6 +908,11 @@ enum FuzzAction {
         /// Replay every written artifact to verify determinism
         #[arg(long)]
         replay: bool,
+        /// Plan the campaign and print the case plan (case id, function,
+        /// mutation operators, auth mode) without executing anything or
+        /// writing artifacts
+        #[arg(long, conflicts_with = "replay")]
+        dry_run: bool,
         /// Output format (pretty | json | jsonl)
         #[arg(short, long, default_value = "pretty")]
         format: String,
@@ -14832,6 +14837,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 resource_limit_is_finding,
                 budget_capped,
                 replay,
+                dry_run,
                 format,
             } => {
                 match commands::fuzz::run(
@@ -14849,6 +14855,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     resource_limit_is_finding,
                     budget_capped,
                     replay,
+                    dry_run,
                     &format,
                 ) {
                     // Findings exist → exit 1 (the only exit code that means
