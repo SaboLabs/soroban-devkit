@@ -1098,3 +1098,266 @@ fn cli_campaign_budget_capped_malformed_is_usage_error() {
     .code(2)
     .stderr(predicate::str::contains("budget-capped"));
 }
+
+// ---------------------------------------------------------------------------
+// `--dry-run`: plan without executing (issue #511)
+// ---------------------------------------------------------------------------
+
+fn dry_run_json(args: &[&str]) -> serde_json::Value {
+    let owned = fixture("us_new.wasm");
+    let mut all = vec![owned.as_str()];
+    all.extend_from_slice(args);
+    let out = fuzz_campaign(&all)
+        .args(["--dry-run", "--format", "json"])
+        .output()
+        .expect("run sdkt");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("plan is json")
+}
+
+#[test]
+fn dry_run_is_deterministic_for_same_seed() {
+    let a = fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--seed",
+        "7",
+        "--cases",
+        "12",
+        "--dry-run",
+    ])
+    .output()
+    .unwrap();
+    let b = fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--seed",
+        "7",
+        "--cases",
+        "12",
+        "--dry-run",
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(a.status.code(), Some(0));
+    assert_eq!(a.stdout, b.stdout, "pretty plans must be byte-identical");
+    let ja = dry_run_json(&["--seed", "7", "--cases", "12"]);
+    let jb = dry_run_json(&["--seed", "7", "--cases", "12"]);
+    assert_eq!(ja, jb);
+}
+
+#[test]
+fn dry_run_case_count_equals_cases() {
+    for n in [1usize, 5, 17] {
+        let plan = dry_run_json(&["--cases", &n.to_string()]);
+        assert_eq!(plan["cases"].as_array().unwrap().len(), n);
+    }
+}
+
+#[test]
+fn dry_run_functions_are_selectable_and_filter_applies() {
+    let plan = dry_run_json(&["--cases", "9"]);
+    let fns: std::collections::BTreeSet<String> = plan["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["function"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!fns.is_empty());
+    let wasm = std::fs::read(fixture("us_new.wasm")).unwrap();
+    let input = sdkt_fuzz::CampaignInput::new(&wasm, [0u8; 32]).unwrap();
+    let (selectable, _) = input.selectable();
+    for f in &fns {
+        assert!(selectable.contains(f), "{f} not selectable");
+    }
+    let only = selectable[0].clone();
+    let filtered = dry_run_json(&["--cases", "4", "--function", &only]);
+    for c in filtered["cases"].as_array().unwrap() {
+        assert_eq!(c["function"], only.as_str());
+        assert!(c["auth_mode"].is_string());
+        assert!(c["operators"].is_array());
+    }
+}
+
+#[test]
+fn dry_run_unknown_function_errors_like_a_real_run() {
+    let wasm = fixture("us_new.wasm");
+    let dry = fuzz_campaign(&[&wasm, "--function", "no_such_fn", "--dry-run"])
+        .output()
+        .unwrap();
+    let real = fuzz_campaign(&[&wasm, "--function", "no_such_fn"])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(2));
+    assert_eq!(dry.status.code(), real.status.code());
+    assert_eq!(dry.stderr, real.stderr);
+}
+
+#[test]
+fn dry_run_writes_no_artifacts() {
+    let dir = temp_dir("dry-run-artifacts");
+    let target = dir.join("artifacts");
+    let out = fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "6",
+        "--expect-success",
+        "hello",
+        "--artifact-dir",
+        target.to_str().unwrap(),
+        "--dry-run",
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!target.exists(), "dry run must not create the artifact dir");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// --config FILE: TOML campaign definitions and precedence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_campaign_config_matches_equivalent_flag_run() {
+    let dir = temp_dir("config-parity");
+    let cfg_dir = dir.join("cfg-out");
+    let flag_dir = dir.join("flag-out");
+    let wasm = fixture("us_new.wasm");
+    let wasm_toml = toml::Value::String(wasm.clone()).to_string();
+
+    let cfg_path = dir.join("fuzz.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"[campaign]
+wasm = {wasm_toml}
+seed = 7
+cases = 4
+auth = "no-auth"
+
+[[expect.error]]
+function = "hello"
+type = "Storage"
+code = 3
+"#
+        ),
+    )
+    .expect("write fuzz.toml");
+
+    let cfg_out = fuzz_campaign(&[
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--artifact-dir",
+        cfg_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .get_output()
+    .stdout
+    .clone();
+
+    let flag_out = fuzz_campaign(&[
+        &wasm,
+        "--seed",
+        "7",
+        "--cases",
+        "4",
+        "--auth",
+        "no-auth",
+        "--expect-error",
+        "hello:Storage:3",
+        "--artifact-dir",
+        flag_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .get_output()
+    .stdout
+    .clone();
+
+    let cfg_json: Value = serde_json::from_slice(&cfg_out).expect("cfg json");
+    let flag_json: Value = serde_json::from_slice(&flag_out).expect("flag json");
+    assert_eq!(cfg_json["findings"], flag_json["findings"]);
+
+    let cfg_ev: Value = serde_json::from_str(
+        &std::fs::read_to_string(cfg_dir.join("campaign-evidence.json")).unwrap(),
+    )
+    .unwrap();
+    let flag_ev: Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_dir.join("campaign-evidence.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg_ev["config"], flag_ev["config"]);
+    assert_eq!(cfg_ev["findings"], flag_ev["findings"]);
+}
+
+#[test]
+fn cli_campaign_config_flag_overrides_and_validation_errors() {
+    let dir = temp_dir("config-overrides");
+    let wasm = fixture("us_new.wasm");
+    let wasm_toml = toml::Value::String(wasm.clone()).to_string();
+    let cfg_path = dir.join("fuzz.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"[campaign]
+wasm = {wasm_toml}
+seed = 1
+cases = 50
+"#
+        ),
+    )
+    .expect("write fuzz.toml");
+
+    // --cases 10 overrides cases = 50 in the config file.
+    let out_override = dir.join("override-out");
+    fuzz_campaign(&[
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--cases",
+        "10",
+        "--artifact-dir",
+        out_override.to_str().unwrap(),
+    ])
+    .assert()
+    .success()
+    .code(0)
+    .stdout(predicate::str::contains("executed=10"));
+
+    // Unknown key rejects before running any case, naming both key and file.
+    let bad_cfg = dir.join("unknown-key.toml");
+    std::fs::write(
+        &bad_cfg,
+        format!(
+            r#"[campaign]
+wasm = {wasm_toml}
+unknown_field = true
+"#
+        ),
+    )
+    .unwrap();
+    fuzz_campaign(&["--config", bad_cfg.to_str().unwrap()])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("unknown_field"))
+        .stderr(predicate::str::contains("unknown-key.toml"));
+
+    // Positional WASM mismatching campaign.wasm exits 2 naming both values.
+    fuzz_campaign(&["other.wasm", "--config", cfg_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("other.wasm"))
+        .stderr(predicate::str::contains(&wasm));
+}
