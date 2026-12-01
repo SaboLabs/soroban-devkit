@@ -195,8 +195,6 @@ pub(crate) fn validate_plan_inputs(
     if input.cases == 0 {
         return Err(FuzzError::InvalidConfig("cases must be greater than 0"));
     }
-    let executor = Executor::new(&input.wasm, default_config(input)?)?;
-    let artifact_config = input.artifact_config();
     let (functions, mut skipped) = input.selectable();
     let (_, all_skipped) = crate::finding::selectable(&input.spec);
     for function in expectations.keys() {
@@ -391,6 +389,9 @@ fn run_campaign_inner(
     expectations: &std::collections::BTreeMap<String, Expected>,
 ) -> Result<(CampaignResult, Vec<FindingArtifact>), FuzzError> {
     let (functions, skipped) = validate_plan_inputs(input)?;
+
+    let executor = Executor::new(&input.wasm, default_config(input)?)?;
+    let artifact_config = input.artifact_config();
 
     let mut result = CampaignResult {
         skipped_functions: skipped,
