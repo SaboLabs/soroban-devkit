@@ -1,615 +1,508 @@
-//! Campaign orchestration: generate → mutate → execute → classify →
-//! minimize → canonical artifact.
+//! Campaign runner: the CLI-facing business logic (Phase 3).
 //!
-//! Pipeline (all in-memory unless artifacts are requested):
+//! Everything the `sdkt fuzz` command needs to do lives here — parsing,
+//! campaign execution, artifact writing, replay, and release-assurance
+//! evidence. The CLI stays a thin adapter: flags in, one call, report out.
 //!
-//! ```text
-//! WASM → ContractSpec → CampaignInput → generate/mutate → sequence/env/auth
-//!      → baseline → fresh Host + shared ModuleCache → execute
-//!      → Observation → Oracle → FINDING → Minimizer → FindingArtifact
-//! ```
-//!
-//! ## Auth wiring (Phase 3)
-//!
-//! [`CampaignInput::auth_mode`] selects the authorization mode for every
-//! case. Entries are built per step by [`crate::auth`] and installed through
-//! the host's enforcing authorization path. Two empirically verified host
-//! behaviors are relied on, and nothing more:
-//!
-//! 1. a `SourceAccount` entry whose root invocation matches the executed host
-//!    function authenticates the transaction source;
-//! 2. a non-matching root, or an `AddressV2` entry carrying an invalid
-//!    signature, fails with an `Auth` error.
-//!
-//! The host does **not** report unconsumed authorization entries, and its
-//! public API exposes no authorization trace, so "an entry existed but was
-//! never used" is not observable. That limitation is recorded, not papered
-//! over: see the Phase 3 verification report.
+//! Exit-code semantics are the CLI's decision, not this module's; the
+//! [`FuzzReport`] exposes exactly what happened (`findings` present, replay
+//! counts) so the adapter can map them without re-deriving anything.
 
-use sdkt_wasm::{parse_contract_spec, ContractSpec};
-use sha2::Digest;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use crate::artifact::{CampaignConfig as ArtifactCampaignConfig, FindingArtifact};
+use crate::artifact::{encode_scval_xdr_hex, FindingArtifact};
 use crate::auth::AuthMode;
-use crate::case::FunctionCall;
+use crate::campaign::{
+    run_campaign_artifacts, sequence_case_counts, summarize, CampaignInput, CampaignResult,
+};
 use crate::environment::Environment;
 use crate::error::FuzzError;
-use crate::executor::Executor;
-use crate::finding::{CaseIdentity, Finding, SkippedFunction};
-use crate::generator::{generate_call, GenerationCaps};
-use crate::minimizer::{minimize_with_oracle, MinimizationTarget};
-use crate::mutation::{mutate_arg, plan_mutation, Mutation, MutationError};
-use crate::oracle::{Classification, Expected, Oracle};
-use crate::sequence::execute_sequence_auth;
+use crate::evidence::{CampaignEvidence, ReplayStatus};
+use crate::oracle::{Expected, ExpectedBehavior};
+use crate::replay::{parse_artifact, replay, ReplayError, ReplayOutcome};
+use soroban_env_host::xdr::ScVal;
 
-/// What a campaign case does with the generated/mutated input.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CaseKind {
-    /// One call.
-    Single,
-    /// Ordered call sequence; the final observation is classified.
-    Sequence(usize),
-}
-
-/// A generated campaign case, pre-execution.
+/// Parsed options for one `sdkt fuzz <wasm>` run.
 #[derive(Clone, Debug)]
-pub struct CampaignCase {
-    pub case_id: String,
-    pub kind: CaseKind,
-    pub function: String,
-    /// Steps: one for `Single`, N for `Sequence`.
-    pub steps: Vec<FunctionCall>,
-    pub auth_mode: AuthMode,
-    /// Mutation that produced this case, if any.
-    pub mutation: Option<Mutation>,
-}
-
-/// Everything a campaign needs, all deterministic.
-pub struct CampaignInput {
-    pub wasm: Vec<u8>,
-    pub spec: ContractSpec,
-    pub seed: [u8; 32],
+pub struct FuzzRunOptions {
+    pub wasm: PathBuf,
+    /// u64 seed, expanded deterministically into the 32-byte host seed.
+    pub seed: u64,
     pub cases: usize,
-    /// Restrict the campaign to one function. An unknown or unsupported
-    /// function is reported as a skip, never silently ignored.
     pub function: Option<String>,
-    /// Sequence length when generating `CaseKind::Sequence` cases.
-    pub sequence_length: usize,
-    /// Every `n`-th case is a sequence (0 = never).
-    pub sequence_every: usize,
-    pub generation: GenerationCaps,
-    /// Mutations per generated case (0 = generation only).
-    pub mutations_per_case: usize,
-    /// Deterministic environment for all executions.
-    pub environment: Environment,
-    /// Authorization mode every case executes under.
+    pub artifact_dir: Option<PathBuf>,
     pub auth_mode: AuthMode,
+    /// `--expect-success FN` declarations.
+    pub expect_success: Vec<String>,
+    /// `--expect-error FN:TYPE:CODE` declarations.
+    pub expect_error: Vec<String>,
+    /// Opt-in rule: budget-class host errors under a declared `Success`
+    /// classify as RESOURCE_LIMIT findings instead of UNEXPECTED_ERROR.
+    /// Default off — resource exhaustion is an outcome, not a verdict.
+    pub resource_limit_is_finding: bool,
+    /// `--budget-capped CPU:MEM`: deterministic per-case CPU/mem ceilings
+    /// (`BudgetPlan::Capped`) so the budget-exhaustion path can be
+    /// exercised at a known limit. `None` = the default budget.
+    pub budget_capped: Option<(u64, u64)>,
+    /// Replay every written artifact (deterministic verification).
+    pub replay: bool,
 }
 
-impl CampaignInput {
-    pub fn new(wasm: &[u8], seed: [u8; 32]) -> Result<Self, FuzzError> {
-        let spec = parse_contract_spec(wasm)
-            .map_err(|e| FuzzError::InvalidConfig(format!("ContractSpec: {e}")))?;
-        Ok(Self {
-            wasm: wasm.to_vec(),
-            spec,
-            seed,
-            cases: 16,
+impl Default for FuzzRunOptions {
+    fn default() -> Self {
+        Self {
+            wasm: PathBuf::new(),
+            seed: 0,
+            cases: 100,
             function: None,
+            artifact_dir: None,
+            auth_mode: AuthMode::NoAuth,
+            expect_success: Vec::new(),
+            expect_error: Vec::new(),
+            resource_limit_is_finding: false,
+            budget_capped: None,
+            replay: false,
+        }
+    }
+}
+
+/// Opt-in multi-step sequence configuration for [`run_with_sequence`].
+///
+/// Kept separate from [`FuzzRunOptions`] so existing library callers that
+/// construct `FuzzRunOptions` literally continue to compile unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SequenceOptions {
+    /// Sequence length when generating `CaseKind::Sequence` cases (`--sequence-length`).
+    pub sequence_length: usize,
+    /// Every `n`-th case is a sequence; `0` disables sequence generation (`--sequence-every`).
+    pub sequence_every: usize,
+}
+
+impl Default for SequenceOptions {
+    fn default() -> Self {
+        Self {
             sequence_length: 2,
             sequence_every: 0,
-            generation: GenerationCaps::default(),
-            mutations_per_case: 2,
-            environment: Environment::default(),
-            auth_mode: AuthMode::NoAuth,
-        })
+        }
+    }
+}
+
+/// Parsed options for one `sdkt fuzz replay <artifact>` run.
+#[derive(Clone, Debug)]
+pub struct ReplayOptions {
+    pub artifact: PathBuf,
+    pub wasm: PathBuf,
+}
+
+/// What one campaign run produced.
+#[derive(Debug)]
+pub struct FuzzReport {
+    pub summary: String,
+    pub result: CampaignResult,
+    /// (file_name, canonical_hash) per written artifact.
+    pub artifacts: Vec<(String, String)>,
+    /// Replay statuses keyed by artifact canonical hash, when requested.
+    pub replay: BTreeMap<String, ReplayStatus>,
+    pub evidence: CampaignEvidence,
+}
+
+impl FuzzReport {
+    /// Pretty rendering (human output; canonical JSON is the evidence file).
+    pub fn to_pretty(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("Campaign summary: {}\n", self.summary));
+        for skipped in &self.result.skipped_functions {
+            out.push_str(&format!(
+                "SKIPPED function={} reason={}\n",
+                skipped.function, skipped.reason
+            ));
+        }
+        for declaration in &self.result.evaluated_declarations {
+            out.push_str(&format!("DECLARATION {declaration} status=evaluated\n"));
+        }
+        for f in &self.result.findings {
+            out.push_str(&format!(
+                "FINDING {} {} {} (minimized_complexity={})\n",
+                f.identity.case_id,
+                f.identity.function,
+                f.reason_code.name(),
+                f.minimization.minimized_complexity
+            ));
+        }
+        for (name, hash) in &self.artifacts {
+            out.push_str(&format!("artifact {name} canonical_hash={hash}\n"));
+        }
+        for (hash, status) in &self.replay {
+            out.push_str(&format!("replay {hash} {:?}\n", replay_line(status)));
+        }
+        out.push_str(&format!(
+            "evidence: completed={} findings={} minimized={} replayed={} deterministic={}\n",
+            self.evidence.campaign_completed,
+            self.evidence.findings.len(),
+            self.evidence.minimized_findings,
+            self.evidence.replay.len(),
+            self.evidence.deterministic,
+        ));
+        out
     }
 
-    /// The function names this campaign may exercise, honouring the
-    /// `function` filter.
-    pub fn selectable(&self) -> (Vec<String>, Vec<SkippedFunction>) {
-        let (all_ok, all_skipped) = crate::finding::selectable(&self.spec);
-        match &self.function {
-            None => (all_ok, all_skipped),
-            Some(want) => {
-                if all_ok.iter().any(|f| f == want) {
-                    (vec![want.clone()], Vec::new())
-                } else if let Some(skip) = all_skipped.iter().find(|s| &s.function == want) {
-                    (Vec::new(), vec![skip.clone()])
-                } else {
-                    (
-                        Vec::new(),
-                        vec![SkippedFunction {
-                            function: want.clone(),
-                            reason: "function not present in ContractSpec".to_string(),
-                        }],
-                    )
+    /// Canonical JSON evidence (release-assurance consumption format).
+    pub fn to_json(&self) -> Result<String, FuzzError> {
+        serde_json::to_string(&self.evidence).map_err(|e| FuzzError::Observation(e.to_string()))
+    }
+
+    /// JSONL: one line per finding, plus a final summary line.
+    pub fn to_jsonl(&self) -> Result<String, FuzzError> {
+        let mut out = String::new();
+        for f in &self.result.findings {
+            // Findings are rich runtime structures; the JSONL stream carries
+            // the evidence-side projection of each finding.
+            let projection = serde_json::json!({
+                "case_id": f.identity.case_id,
+                "function": f.identity.function,
+                "reason_code": f.reason_code.name(),
+                "auth_mode": f.identity.auth_mode,
+                "mutation_id": f.identity.mutation_id,
+                "mutation_ids": f.identity.mutation_ids,
+                "operators": f.identity.operators,
+                "minimized": f.minimization.attempted && f.minimization.preserved,
+            });
+            out.push_str(
+                &serde_json::to_string(&projection)
+                    .map_err(|e| FuzzError::Observation(e.to_string()))?,
+            );
+            out.push('\n');
+        }
+        out.push_str(
+            &serde_json::to_string(&self.evidence)
+                .map_err(|e| FuzzError::Observation(e.to_string()))?,
+        );
+        out.push('\n');
+        Ok(out)
+    }
+}
+
+fn replay_line(s: &ReplayStatus) -> &'static str {
+    match s {
+        ReplayStatus::NotReplayed => "not_replayed",
+        ReplayStatus::Reproduced { .. } => "reproduced",
+        ReplayStatus::Mismatch { .. } => "mismatch",
+        ReplayStatus::Error { .. } => "error",
+    }
+}
+
+/// Run a campaign: read the WASM, generate/mutate/execute/classify/minimize,
+/// write one artifact per finding, optionally replay them, and build the
+/// release-assurance evidence.
+pub fn run(options: &FuzzRunOptions) -> Result<FuzzReport, FuzzError> {
+    run_with_sequence(options, SequenceOptions::default())
+}
+
+/// Run a campaign with explicit multi-step [`SequenceOptions`].
+pub fn run_with_sequence(
+    options: &FuzzRunOptions,
+    sequence: SequenceOptions,
+) -> Result<FuzzReport, FuzzError> {
+    if sequence.sequence_every > 0 && sequence.sequence_length < 2 {
+        return Err(FuzzError::InvalidConfig(format!(
+            "sequence_length must be >= 2 when sequence_every > 0 (got {})",
+            sequence.sequence_length
+        )));
+    }
+
+    let wasm = std::fs::read(&options.wasm).map_err(|e| {
+        FuzzError::InvalidConfig(format!("reading {}: {e}", options.wasm.display()))
+    })?;
+
+    let mut input = CampaignInput::new(&wasm, expand_seed(options.seed))?;
+    if options.cases == 0 {
+        return Err(FuzzError::InvalidConfig("cases must be greater than 0".to_string()));
+    }
+    input.cases = options.cases;
+    input.function = options.function.clone();
+    input.auth_mode = options.auth_mode;
+    input.sequence_length = sequence.sequence_length;
+    input.sequence_every = sequence.sequence_every;
+    // A capped budget is opt-in via --budget-capped; the default budget is
+    // unchanged (BudgetPlan::Default).
+    input.environment = match options.budget_capped {
+        Some((cpu, mem)) => Environment {
+            budget: crate::environment::BudgetPlan::Capped { cpu, mem },
+            ..Environment::default()
+        },
+        None => Environment::default(),
+    };
+
+    let expectations = build_expectations(options, &input.spec)?;
+    let (mut result, artifacts) = run_campaign_artifacts(&input, &expectations)?;
+    for declaration in &options.expect_success {
+        if result
+            .evaluated_functions
+            .iter()
+            .any(|function| function == declaration)
+        {
+            result.evaluated_declarations.push(declaration.clone());
+        }
+    }
+    for declaration in &options.expect_error {
+        if let Some(function) = declaration.split(':').next() {
+            if result
+                .evaluated_functions
+                .iter()
+                .any(|evaluated| evaluated == function)
+            {
+                result.evaluated_declarations.push(declaration.clone());
+            }
+        }
+    }
+
+    // Artifacts: write only actual Classification::Finding findings.
+    let dir = match &options.artifact_dir {
+        Some(d) => d.clone(),
+        None => std::env::current_dir()
+            .map_err(|e| FuzzError::InvalidConfig(format!("cwd: {e}"))?)
+            .join("sdkt-fuzz-artifacts"),
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| FuzzError::InvalidConfig(format!("creating artifact dir: {e}")))?;
+
+    let mut written: Vec<(String, String)> = Vec::new();
+    let mut written_artifacts: Vec<FindingArtifact> = Vec::new();
+    for art in &artifacts {
+        let name = artifact_file_name(art);
+        let path = dir.join(&name);
+        std::fs::write(&path, format!("{}\n", art.canonical_json()))
+            .map_err(|e| FuzzError::InvalidConfig(format!("writing artifact: {e}")))?;
+        written.push((name, art.canonical_hash()));
+        written_artifacts.push(art.clone());
+    }
+
+    // Deterministic verification via replay (opt-in).
+    let mut replay_map: BTreeMap<String, ReplayStatus> = BTreeMap::new();
+    if options.replay {
+        for art in &written_artifacts {
+            match replay(art, &wasm) {
+                Ok(outcome) => {
+                    crate::evidence::record_replay(&mut replay_map, &art.canonical_hash(), &outcome)
+                }
+                Err(e) => {
+                    replay_map.insert(
+                        art.canonical_hash(),
+                        ReplayStatus::Error {
+                            reason: e.to_string(),
+                        },
+                    );
                 }
             }
         }
     }
 
-    /// Artifact-ready configuration snapshot for this campaign.
-    pub fn artifact_config(&self) -> ArtifactCampaignConfig {
-        ArtifactCampaignConfig {
-            wasm_sha256: hex(&sha2::Sha256::digest(&self.wasm)),
-            seed_hex: hex(&self.seed),
-            cases: self.cases,
-            function: self.function.clone(),
-            sequence_length: self.sequence_length,
-            sequence_every: self.sequence_every,
-            mutations_per_case: self.mutations_per_case,
-            generation: self.generation.into(),
-            environment: crate::artifact::EnvironmentSnapshot::from(&self.environment),
-            auth_modes: vec![self.auth_mode.name().to_string()],
-        }
-    }
-}
+    // Determinism verdict: re-run the same campaign and compare the artifact
+    // stream. Cheap enough for the CLI's default case budgets.
+    let deterministic = determinism_check(&wasm, &input, &expectations, &artifacts)?;
 
-/// In-memory campaign result.
-#[derive(Clone, Debug, Default)]
-pub struct CampaignResult {
-    /// Case ids whose observations classified as PASS.
-    pub passed: Vec<String>,
-    /// Case ids whose observations matched a declared EXPECTED_ERROR.
-    pub expected_errors: Vec<String>,
-    /// Classified findings (with minimization attached).
-    pub findings: Vec<Finding>,
-    /// Functions skipped, with reasons (never silent).
-    pub skipped_functions: Vec<SkippedFunction>,
-    /// Contract functions whose declared expectation was evaluated.
-    pub evaluated_functions: Vec<String>,
-    /// Original declaration strings whose rules were evaluated.
-    pub evaluated_declarations: Vec<String>,
-    /// Cases actually executed.
-    pub executed: usize,
-}
+    let evidence = CampaignEvidence::from_result(
+        &result,
+        input.artifact_config(),
+        &written_artifacts,
+        &replay_map,
+        deterministic,
+        options.resource_limit_is_finding,
+    );
 
-impl CampaignResult {
-    /// Minimized findings only.
-    pub fn minimized_findings(&self) -> impl Iterator<Item = &Finding> {
-        self.findings.iter().filter(|f| f.minimization.attempted)
-    }
-}
-
-/// Run the campaign: generate → mutate → execute → classify → minimize.
-pub fn run_campaign(
-    input: &CampaignInput,
-    expectations: &std::collections::BTreeMap<String, Expected>,
-) -> Result<CampaignResult, FuzzError> {
-    run_campaign_inner(input, expectations).map(|(result, _)| result)
-}
-
-/// Run the campaign and produce one canonical artifact per finding.
-pub fn run_campaign_artifacts(
-    input: &CampaignInput,
-    expectations: &std::collections::BTreeMap<String, Expected>,
-) -> Result<(CampaignResult, Vec<FindingArtifact>), FuzzError> {
-    run_campaign_inner(input, expectations)
-}
-
-pub(crate) fn validate_plan_inputs(
-    input: &CampaignInput,
-) -> Result<(Vec<String>, Vec<SkippedFunction>), FuzzError> {
-    if input.cases == 0 {
-        return Err(FuzzError::InvalidConfig("cases must be greater than 0"));
-    }
-    let executor = Executor::new(&input.wasm, default_config(input)?)?;
-    let artifact_config = input.artifact_config();
-    let (functions, mut skipped) = input.selectable();
-    let (_, all_skipped) = crate::finding::selectable(&input.spec);
-    for function in expectations.keys() {
-        if !functions.contains(function) && !skipped.iter().any(|skip| &skip.function == function) {
-            if let Some(skip) = all_skipped.iter().find(|skip| &skip.function == function) {
-                skipped.push(skip.clone());
-            } else if input
-                .function
-                .as_ref()
-                .map(|selected| selected != function)
-                .unwrap_or(false)
-            {
-                skipped.push(SkippedFunction {
-                    function: function.clone(),
-                    reason: "declaration not selected by --function".to_string(),
-                });
-            }
-        }
-    }
-    if functions.is_empty() {
-        return match &input.function {
-            Some(want) => {
-                let reason = skipped
-                    .first()
-                    .map(|s| s.reason.as_str())
-                    .unwrap_or("no runnable function matched");
-                Err(FuzzError::InvalidConfig(format!(
-                    "function filter '{want}' matched no runnable function ({reason})"
-                )))
-            }
-            None => Err(FuzzError::InvalidConfig(format!(
-                "contract has no runnable functions ({} skipped)",
-                skipped.len()
-            ))),
-        };
-    }
-    Ok((functions, skipped))
-}
-
-/// One case after generation and mutation, before any execution.
-struct PlannedCase {
-    case_id: String,
-    is_sequence: bool,
-    steps: Vec<FunctionCall>,
-    /// Mutations actually applied, in order.
-    mutations: Vec<Mutation>,
-}
-
-/// Generate and mutate case `case_number` for `function`. Pure and
-/// deterministic: no executor, no host, no I/O. Shared by the execution path
-/// and [`plan_campaign`] so a dry run plans exactly what a real run executes.
-fn build_case(
-    input: &CampaignInput,
-    function: &str,
-    case_number: usize,
-) -> Result<PlannedCase, FuzzError> {
-    let function = function.to_string();
-    let case_id = format!("case{case_number:04}");
-    let is_sequence = input.sequence_every > 0
-        && input.sequence_length > 1
-        && case_number.is_multiple_of(input.sequence_every);
-
-    // --- Generate the base call (or sequence) ----------------------
-    let base_call = generate_call(
-        &input.spec,
-        &function,
-        &input.seed,
-        &case_id,
-        input.generation,
+    // Write the evidence file next to the artifacts (release-assurance input).
+    let evidence_path = dir.join("campaign-evidence.json");
+    std::fs::write(
+        &evidence_path,
+        serde_json::to_string_pretty(&evidence)
+            .map_err(|e| FuzzError::Observation(e.to_string()))?,
     )
-    .map_err(|e| FuzzError::InvalidConfig(format!("generator: {e}")))?;
-    let mut steps: Vec<FunctionCall> = if is_sequence {
-        (0..input.sequence_length)
-            .map(|i| {
-                let seq_case_id = format!("{case_id}/gen{i}");
-                let generated = generate_call(
-                    &input.spec,
-                    &function,
-                    &input.seed,
-                    &seq_case_id,
-                    input.generation,
-                )
-                .map_err(|e| FuzzError::InvalidConfig(format!("generator: {e}")))?;
-                Ok(FunctionCall::new(function.clone(), generated.args))
-            })
-            .collect::<Result<Vec<_>, FuzzError>>()?
+    .map_err(|e| FuzzError::InvalidConfig(format!("writing evidence: {e}")))?;
+
+    let summary = if input.sequence_every > 0 && input.sequence_length > 1 {
+        let (sequences, single_step) =
+            sequence_case_counts(result.executed, input.sequence_length, input.sequence_every);
+        format!(
+            "{} sequences={sequences} single_step={single_step}",
+            summarize(&result)
+        )
     } else {
-        vec![FunctionCall::new(function.clone(), base_call.args)]
+        summarize(&result)
     };
 
-    // --- Mutations (typed, deterministic, non-targets preserved) ---
-    let mut mutations: Vec<Mutation> = Vec::new();
-    if input.mutations_per_case > 0 && !is_sequence {
-        let param_types: Vec<&sdkt_wasm::ContractType> = input
-            .spec
+    Ok(FuzzReport {
+        summary,
+        result,
+        artifacts: written,
+        replay: replay_map,
+        evidence,
+    })
+}
+
+/// Run one artifact against a WASM file.
+pub fn run_replay(options: &ReplayOptions) -> Result<ReplayOutcome, ReplayError> {
+    let json = std::fs::read(&options.artifact).map_err(|e| {
+        ReplayError::Malformed(format!("reading {}: {e}", options.artifact.display()))
+    })?;
+    let wasm = std::fs::read(&options.wasm).map_err(|e| ReplayError::WasmRead {
+        path: options.wasm.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let artifact = parse_artifact(&json)?;
+    replay(&artifact, &wasm)
+}
+
+/// Render a replay outcome as a single canonical line (stable across
+/// processes; the CLI adapter prints it verbatim).
+pub fn replay_line(outcome: &ReplayOutcome) -> String {
+    match outcome {
+        ReplayOutcome::Reproduced {
+            reason_code,
+            observation_hash,
+            artifact_hash,
+        } => format!(
+            "REPRODUCED reason={} artifact_hash={artifact_hash} observation_hash={observation_hash} canonical={}",
+            reason_code.name(),
+            outcome.canonical_hash()
+        ),
+        ReplayOutcome::Mismatch {
+            expected,
+            actual,
+            artifact_hash,
+            observation_hash,
+        } => format!(
+            "MISMATCH expected={expected:?} actual={actual:?} artifact_hash={artifact_hash} observation_hash={observation_hash} canonical={}",
+            outcome.canonical_hash()
+        ),
+    }
+}
+
+/// Deterministic artifact file name for a finding (case_id is positional
+/// and unique; reason disambiguates re-issues).
+pub fn artifact_file_name(art: &FindingArtifact) -> String {
+    format!(
+        "finding-{}-{}.json",
+        art.case_id,
+        art.reason_code.to_lowercase()
+    )
+}
+
+/// u64 CLI seed → 32-byte host seed (little-endian + fixed fill: stable and
+/// reversible-by-reading-the-artifact).
+pub fn expand_seed(seed: u64) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    bytes
+}
+
+/// Parse `--expect-success` / `--expect-error FN:TYPE:CODE` into the
+/// expectations map. Malformed declarations are configuration errors, not
+/// findings.
+fn build_expectations(
+    options: &FuzzRunOptions,
+    spec: &sdkt_wasm::ContractSpec,
+) -> Result<BTreeMap<String, Expected>, FuzzError> {
+    let mut map = BTreeMap::new();
+    for f in &options.expect_success {
+        if !spec
             .functions
             .iter()
-            .find(|f| f.name == function)
-            .map(|f| f.parameters.iter().map(|p| &p.type_).collect())
-            .unwrap_or_default();
-        let args = &mut steps[0].args;
-        for m in 0..input.mutations_per_case {
-            let Some((arg_index, operator)) = plan_mutation(&param_types, &input.seed, &case_id, m)
-            else {
-                break;
-            };
-            if arg_index >= args.len() {
-                continue;
-            }
-            let t = param_types[arg_index];
-            match mutate_arg(
-                t,
-                args,
-                arg_index,
-                operator,
-                &input.seed,
-                &case_id,
-                input.generation,
-            ) {
-                Ok(mutation) => {
-                    *args = mutation.args.clone();
-                    mutations.push(mutation);
-                }
-                Err(MutationError::NoApplicableMutation)
-                | Err(MutationError::ArgIndexOutOfRange { .. }) => continue,
-                Err(e) => return Err(FuzzError::Execution(format!("mutation: {e}"))),
-            }
+            .any(|contract_fn| contract_fn.name == *f)
+        {
+            return Err(FuzzError::InvalidConfig(format!(
+                "--expect-success `{f}` names function `{f}` absent from ContractSpec"
+            )));
         }
+        map.insert(
+            f.clone(),
+            Expected {
+                behavior: ExpectedBehavior::Success {
+                    expect_return: None,
+                },
+                resource_limit_is_finding: options.resource_limit_is_finding,
+                ..Default::default()
+            },
+        );
     }
-
-    Ok(PlannedCase {
-        case_id,
-        is_sequence,
-        steps,
-        mutations,
-    })
-}
-
-/// One planned case of a dry run.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct PlannedCaseSummary {
-    pub case_id: String,
-    pub function: String,
-    /// `single` or `sequence`.
-    pub kind: String,
-    /// Names of the mutation operators actually applied, in order.
-    pub operators: Vec<String>,
-    pub auth_mode: String,
-}
-
-/// The case plan for a campaign, produced without executing anything.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct CampaignPlan {
-    pub cases: Vec<PlannedCaseSummary>,
-    pub skipped_functions: Vec<SkippedFunction>,
-}
-
-/// Plan a campaign without creating an executor or running the host.
-/// Validates exactly like [`run_campaign`] (zero cases and an unknown or
-/// unrunnable function filter are the same errors).
-pub fn plan_campaign(input: &CampaignInput) -> Result<CampaignPlan, FuzzError> {
-    let (functions, skipped) = validate_plan_inputs(input)?;
-    let mut cases = Vec::with_capacity(input.cases);
-    for case_number in 0..input.cases {
-        let function = &functions[case_number % functions.len()];
-        let built = build_case(input, function, case_number)?;
-        cases.push(PlannedCaseSummary {
-            case_id: built.case_id,
-            function: function.clone(),
-            kind: if built.is_sequence {
-                "sequence"
-            } else {
-                "single"
-            }
-            .to_string(),
-            operators: built
-                .mutations
-                .iter()
-                .map(|m| m.operator.name().to_string())
-                .collect(),
-            auth_mode: input.auth_mode.name().to_string(),
-        });
-    }
-    Ok(CampaignPlan {
-        cases,
-        skipped_functions: skipped,
-    })
-}
-
-fn run_campaign_inner(
-    input: &CampaignInput,
-    expectations: &std::collections::BTreeMap<String, Expected>,
-) -> Result<(CampaignResult, Vec<FindingArtifact>), FuzzError> {
-    let (functions, skipped) = validate_plan_inputs(input)?;
-
-    let mut result = CampaignResult {
-        skipped_functions: skipped,
-        ..Default::default()
-    };
-    let mut artifacts: Vec<FindingArtifact> = Vec::new();
-
-    for case_number in 0..input.cases {
-        let function = functions[case_number % functions.len()].clone();
-        let PlannedCase {
-            case_id,
-            is_sequence,
-            mut steps,
-            mutations,
-        } = build_case(input, &function, case_number)?;
-        let mutation_chain: Vec<Mutation> = mutations;
-
-        // --- Expectation & oracle --------------------------------------
-        let expected = expectations.get(&function).cloned().unwrap_or_default();
-        let oracle = Oracle::with_auth_mode(expected.clone(), input.auth_mode);
-
-        // --- Authorization entries for this case -----------------------
-        let auth_per_step = auth_for_steps(&executor, &steps, input.auth_mode, &case_id)?;
-
-        // --- Execute ----------------------------------------------------
-        let observation = if is_sequence {
-            execute_sequence_auth(
-                &executor,
-                &[],
-                &input.environment,
-                &steps,
-                &case_id,
-                &auth_per_step,
-            )?
-            .final_observation
-        } else {
-            let case = executor.case(&case_id, steps[0].clone(), Vec::new());
-            match auth_per_step.first() {
-                Some(entries) => executor.execute_with_auth(&case, &input.environment, entries)?,
-                None => executor.execute_with(&case, &input.environment)?,
-            }
+    for decl in &options.expect_error {
+        let mut parts = decl.splitn(3, ':');
+        let (Some(function), Some(error_type), Some(code)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(FuzzError::InvalidConfig(format!(
+                "--expect-error expects FN:TYPE:CODE, got `{decl}`"
+            )));
         };
-
-        // --- Classify ---------------------------------------------------
-        let classification = oracle.classify(&observation);
-        result.executed += 1;
-        if expectations.contains_key(&function) && !result.evaluated_functions.contains(&function) {
-            result.evaluated_functions.push(function.clone());
+        let code: u32 = code.parse().map_err(|e| {
+            FuzzError::InvalidConfig(format!("--expect-error `{decl}`: bad code: {e}"))
+        })?;
+        if !spec
+            .functions
+            .iter()
+            .any(|contract_fn| contract_fn.name == function)
+        {
+            return Err(FuzzError::InvalidConfig(format!(
+                "--expect-error `{decl}` names function `{function}` absent from ContractSpec"
+            )));
         }
-        match classification {
-            Classification::Pass => result.passed.push(case_id),
-            Classification::ExpectedError => result.expected_errors.push(case_id),
-            Classification::Finding(reason) => {
-                let outcome = minimize_with_oracle(
-                    &executor,
-                    MinimizationTarget {
-                        steps: steps.clone(),
-                        baseline: Vec::new(),
-                        environment: input.environment.clone(),
-                    },
-                    Some(&oracle),
-                    &Classification::Finding(reason),
-                    observation.is_success(),
-                )?;
-                steps = outcome.steps.clone();
-
-                // Re-observe the minimized case for the finding record.
-                let minimized_auth = auth_for_steps(&executor, &steps, input.auth_mode, &case_id)?;
-                let minimized_observation = if steps.len() > 1 {
-                    execute_sequence_auth(
-                        &executor,
-                        &[],
-                        &input.environment,
-                        &steps,
-                        &case_id,
-                        &minimized_auth,
-                    )?
-                    .final_observation
-                } else {
-                    let case = executor.case(&case_id, steps[0].clone(), Vec::new());
-                    match minimized_auth.first() {
-                        Some(entries) => {
-                            executor.execute_with_auth(&case, &input.environment, entries)?
-                        }
-                        None => executor.execute_with(&case, &input.environment)?,
-                    }
-                };
-
-                let identity = CaseIdentity {
-                    case_id: case_id.clone(),
-                    wasm_hash: hex(&executor.wasm_hash()),
-                    function: function.clone(),
-                    mutation_id: mutation_chain.last().map(|m| m.mutation_id.clone()),
-                    operator: mutation_chain.last().map(|m| m.operator.name().to_string()),
-                    mutation_ids: mutation_chain
-                        .iter()
-                        .map(|m| m.mutation_id.clone())
-                        .collect(),
-                    operators: mutation_chain
-                        .iter()
-                        .map(|m| m.operator.name().to_string())
-                        .collect(),
-                    auth_mode: input.auth_mode.name().to_string(),
-                };
-                let mut minimization = outcome.minimization;
-                minimization.preserved =
-                    oracle.classify(&minimized_observation) == Classification::Finding(reason);
-
-                let finding = Finding {
-                    reason_code: reason,
-                    identity,
-                    case: executor.case(&case_id, steps[0].clone(), Vec::new()),
-                    // The full executed (post-minimization) sequence: the
-                    // same list the artifact's `sequence` is built from,
-                    // and the input `minimized_observation` is the final
-                    // step's observation of.
-                    steps: steps.clone(),
-                    mutation: mutation_chain.last().cloned(),
-                    mutations: mutation_chain,
-                    environment: input.environment.clone(),
-                    expected,
-                    observation: minimized_observation,
-                    minimization,
-                };
-                artifacts.push(FindingArtifact::from_finding(
-                    &finding,
-                    artifact_config.clone(),
-                    &steps,
-                    &input.wasm,
-                ));
-                result.findings.push(finding);
-            }
+        if options.expect_success.iter().any(|name| name == function) {
+            return Err(FuzzError::InvalidConfig(format!(
+                "conflicting expectations for function '{function}': declared by both --expect-success and --expect-error"
+            )));
         }
+        map.insert(
+            function.to_string(),
+            Expected {
+                behavior: ExpectedBehavior::Error {
+                    error_type: error_type.to_string(),
+                    code,
+                },
+                resource_limit_is_finding: options.resource_limit_is_finding,
+                ..Default::default()
+            },
+        );
     }
-
-    if result.executed == 0 {
-        return Err(FuzzError::InvalidConfig(
-            "campaign executed 0 cases".to_string(),
-        ));
-    }
-
-    Ok((result, artifacts))
+    Ok(map)
 }
 
-/// Build the per-step authorization entries for a case.
-///
-/// `NoAuth` yields an empty vector (the host enforces with no
-/// authorizations). Other modes build one entry per step via
-/// [`crate::auth::invoke_auth_entries`], with that step's call as the root.
-fn auth_for_steps(
-    executor: &Executor,
-    steps: &[FunctionCall],
-    mode: AuthMode,
-    case_id: &str,
-) -> Result<Vec<Vec<Vec<u8>>>, FuzzError> {
-    if mode == AuthMode::NoAuth {
-        return Ok(Vec::new());
-    }
-    let mut per_step = Vec::with_capacity(steps.len());
-    for (i, call) in steps.iter().enumerate() {
-        let contract = executor
-            .case(format!("{case_id}/step{i}"), call.clone(), Vec::new())
-            .contract_address();
-        per_step.push(invoke_auth_entries_for(executor, i, mode, &contract, call)?);
-    }
-    Ok(per_step)
+/// Re-run the campaign and compare artifact streams byte-for-byte. The
+/// campaign is deterministic by construction; this is the CLI's evidence
+/// assertion, not a new mechanism.
+fn determinism_check(
+    wasm: &[u8],
+    input: &CampaignInput,
+    expectations: &BTreeMap<String, Expected>,
+    artifacts: &[FindingArtifact],
+) -> Result<bool, FuzzError> {
+    let mut replay_input = CampaignInput::new(wasm, input.seed)?;
+    replay_input.cases = input.cases;
+    replay_input.function = input.function.clone();
+    replay_input.auth_mode = input.auth_mode;
+    replay_input.environment = input.environment.clone();
+    replay_input.sequence_length = input.sequence_length;
+    replay_input.sequence_every = input.sequence_every;
+    replay_input.mutations_per_case = input.mutations_per_case;
+    let (_, second) = run_campaign_artifacts(&replay_input, expectations)?;
+    Ok(second
+        .iter()
+        .map(|a| a.canonical_hash())
+        .collect::<Vec<_>>()
+        == artifacts
+            .iter()
+            .map(|a| a.canonical_hash())
+            .collect::<Vec<_>>())
 }
 
-fn invoke_auth_entries_for(
-    _executor: &Executor,
-    _step: usize,
-    mode: AuthMode,
-    contract: &soroban_env_host::xdr::ScAddress,
-    call: &FunctionCall,
-) -> Result<Vec<Vec<u8>>, FuzzError> {
-    crate::auth::invoke_auth_entries(mode, contract, call)
+/// Load and validate an artifact from disk (used by tests + the CLI).
+pub fn load_artifact(path: &Path) -> Result<FindingArtifact, ReplayError> {
+    let json = std::fs::read(path)
+        .map_err(|e| ReplayError::Malformed(format!("reading {}: {e}", path.display())))?;
+    parse_artifact(&json)
 }
 
-fn default_config(input: &CampaignInput) -> Result<crate::config::FuzzConfig, FuzzError> {
-    let cfg = crate::config::FuzzConfig {
-        seed: input.seed,
-        ..Default::default()
-    };
-    input.environment.validate(&cfg)?;
-    Ok(cfg)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Count `(sequence_cases, single_step_cases)` for an executed campaign.
-///
-/// Matches the `is_sequence` branch in [`run_campaign`]: when
-/// `sequence_every > 0` and `sequence_length > 1`, every case whose 0-based
-/// index is a multiple of `sequence_every` executes as a sequence and the
-/// remaining cases execute as single-step calls.
-pub fn sequence_case_counts(
-    executed: usize,
-    sequence_length: usize,
-    sequence_every: usize,
-) -> (usize, usize) {
-    if sequence_every > 0 && sequence_length > 1 {
-        let sequences = (0..executed)
-            .filter(|c| c.is_multiple_of(sequence_every))
-            .count();
-        (sequences, executed.saturating_sub(sequences))
-    } else {
-        (0, executed)
-    }
-}
-
-/// Convenience: a one-line summary (logging only).
-pub fn summarize(result: &CampaignResult) -> String {
-    format!(
-        "executed={} passed={} expected_errors={} findings={} skipped={}",
-        result.executed,
-        result.passed.len(),
-        result.expected_errors.len(),
-        result.findings.len(),
-        result.skipped_functions.len(),
-    )
+/// Convenience for CLI/tests: the ScVal hex of a U32 (expected-return
+/// declarations need the canonical encoding once).
+pub fn u32_scval_hex(n: u32) -> String {
+    encode_scval_xdr_hex(&ScVal::U32(n))
 }
