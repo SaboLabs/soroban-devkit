@@ -570,6 +570,7 @@ impl AuditRule for {struct_name} {{
                     severity: self.severity(),
                     message: format!("{{}} matched trigger function `{{}}`", "{rule_id}", s.fn_name),
                     location: Some(s.fn_name.clone()),
+                    line: s.line,
                 }});
             }}
         }}
@@ -1033,6 +1034,7 @@ fn rule_fires_on_trigger_function() {{
         state_writes: 0,
         is_entrypoint: true,
         returns_value: false,
+            line: None,
     }}];
     let ctx = AuditContext {{ spec: None }};
     let mut report = AuditReport::default();
@@ -1059,6 +1061,7 @@ fn rule_silent_on_normal_function() {{
         state_writes: 0,
         is_entrypoint: true,
         returns_value: false,
+            line: None,
     }}];
     let ctx = AuditContext {{ spec: None }};
     let mut report = AuditReport::default();

@@ -86,6 +86,8 @@ pub struct FnScan {
     /// read-only accessor.
     #[serde(default)]
     pub returns_value: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 impl FnScan {
@@ -101,6 +103,7 @@ impl FnScan {
             state_writes: 0,
             is_entrypoint: false,
             returns_value: false,
+            line: None,
         }
     }
 
@@ -534,6 +537,10 @@ fn signature_returns_value(sig: &syn::Signature) -> bool {
 /// Build a `FnScan` for one function signature + body.
 fn fn_scan(sig: &syn::Signature, block: &syn::Block) -> FnScan {
     let mut scan = FnScan::new(sig.ident.to_string());
+    let start_line = sig.ident.span().start().line;
+    if start_line > 0 {
+        scan.line = Some(start_line);
+    }
     scan.returns_value = signature_returns_value(sig);
     for input in &sig.inputs {
         if let FnArg::Typed(pt) = input {
@@ -688,6 +695,7 @@ mod tests {
                     severity: Severity::Info,
                     message: "stub fired".into(),
                     location: None,
+                    line: None,
                 });
             }
         }
@@ -1036,5 +1044,63 @@ mod tests {
         assert_rule(&Auth002);
         assert_rule(&Auth003);
         assert_rule(&Move001);
+    }
+}
+
+#[cfg(test)]
+mod sarif_line_propagation_tests {
+    use super::*;
+    use crate::sarif::report_to_sarif_string;
+    use crate::types::AuditSummary;
+
+    #[test]
+    fn scanned_findings_populate_source_line_and_sarif_region_start_line() {
+        let src = r#"
+pub struct MyContract;
+
+#[contractimpl]
+impl MyContract {
+    pub fn helper() {}
+
+    pub fn initialize() {
+        // missing require_auth on line 8
+    }
+}
+"#;
+        let scans = scan_all_functions_str(src).expect("valid Rust source");
+        let init_scan = scans
+            .iter()
+            .find(|s| s.fn_name == "MyContract::initialize")
+            .expect("initialize scan");
+        assert_eq!(init_scan.line, Some(8));
+
+        let mut report = AuditReport {
+            findings: Vec::new(),
+            summary: AuditSummary::default(),
+        };
+        let mut reg = crate::registry::RuleRegistry::new();
+        reg.register_builtin_rules();
+        let ctx = AuditContext { spec: None };
+        reg.run_all(&scans, &ctx, &[], &mut report);
+
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "AUTH-001")
+            .expect("AUTH-001 finding");
+        assert_eq!(finding.line, Some(8));
+
+        let mut tagged = finding.clone();
+        tagged.file = Some("src/lib.rs".to_string());
+        let sarif_report = AuditReport {
+            findings: vec![tagged],
+            summary: AuditSummary::default(),
+        };
+
+        let sarif_json =
+            report_to_sarif_string(&sarif_report, "0.1.0", "2.7.0", &[]).expect("SARIF serializes");
+        let parsed: serde_json::Value = serde_json::from_str(&sarif_json).expect("valid JSON");
+        let region = &parsed["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"];
+        assert_eq!(region["startLine"], 8);
     }
 }

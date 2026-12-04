@@ -49,6 +49,9 @@ pub struct Finding {
     pub file: Option<String>,
     /// Optional human-readable location (function name, or `fn:binding`).
     pub location: Option<String>,
+    /// Optional 1-based source line number where the finding occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 /// Aggregate counts by severity.

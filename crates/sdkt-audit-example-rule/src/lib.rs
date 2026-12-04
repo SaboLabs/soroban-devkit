@@ -41,6 +41,7 @@ impl AuditRule for ExampleRule {
                     severity: self.severity(),
                     message: format!("Example rule matched trigger function `{}`", s.fn_name),
                     location: Some(s.fn_name.clone()),
+                    line: s.line,
                 });
             }
         }
@@ -79,6 +80,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            line: None,
         }];
         let ctx = AuditContext { spec: None };
         let mut report = AuditReport::default();
@@ -100,6 +102,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            line: None,
         }];
         let ctx = AuditContext { spec: None };
         let mut report = AuditReport::default();
