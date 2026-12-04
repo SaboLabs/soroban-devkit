@@ -97,8 +97,16 @@ pub struct SarifLocation {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SarifRegion {
+    pub start_line: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SarifPhysicalLocation {
     pub artifact_location: SarifArtifactLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<SarifRegion>,
 }
 
 #[derive(Debug, Serialize)]
@@ -412,6 +420,7 @@ fn finding_to_result(f: &Finding, source_file: &str) -> SarifResult {
         locations: vec![SarifLocation {
             physical_location: SarifPhysicalLocation {
                 artifact_location: SarifArtifactLocation { uri, uri_base_id },
+                region: f.line.map(|start_line| SarifRegion { start_line }),
             },
         }],
     }
@@ -445,6 +454,7 @@ fn finding_to_result_for_file(f: &Finding) -> SarifResult {
         locations: vec![SarifLocation {
             physical_location: SarifPhysicalLocation {
                 artifact_location: SarifArtifactLocation { uri, uri_base_id },
+                region: f.line.map(|start_line| SarifRegion { start_line }),
             },
         }],
     }
@@ -478,6 +488,7 @@ mod tests {
             message: msg.to_string(),
             file: None,
             location: loc.map(str::to_string),
+            line: None,
         }
     }
 
@@ -661,6 +672,7 @@ mod tests {
             message: "msg a".to_string(),
             file: Some("a.rs".to_string()),
             location: None,
+            line: None,
         });
         report.add(Finding {
             rule_id: "AUTH-003".to_string(),
@@ -668,6 +680,7 @@ mod tests {
             message: "msg b".to_string(),
             file: Some("b.rs".to_string()),
             location: None,
+            line: None,
         });
 
         let log = to_sarif_multi_file(&report, "2.5.0", &make_rules());
@@ -950,5 +963,48 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["$schema"], SARIF_SCHEMA);
         assert_eq!(v["version"], "2.1.0");
+    }
+}
+
+#[cfg(test)]
+mod region_emission_tests {
+    use super::*;
+    use crate::types::{AuditReport, AuditSummary, Finding, Severity};
+
+    #[test]
+    fn sarif_emits_region_start_line_when_present_and_omits_when_none() {
+        let report = AuditReport {
+            findings: vec![
+                Finding {
+                    file: Some("src/lib.rs".into()),
+                    rule_id: "AUTH-001".into(),
+                    severity: Severity::Critical,
+                    message: "missing auth".into(),
+                    location: Some("initialize".into()),
+                    line: Some(42),
+                },
+                Finding {
+                    file: Some("src/lib.rs".into()),
+                    rule_id: "WASM-001".into(),
+                    severity: Severity::Warning,
+                    message: "wasm finding without source line".into(),
+                    location: None,
+                    line: None,
+                },
+            ],
+            summary: AuditSummary::default(),
+        };
+
+        let json =
+            report_to_sarif_string(&report, "0.1.0", "2.7.0", &[]).expect("SARIF serializes");
+        let val: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let results = val["runs"][0]["results"].as_array().expect("results array");
+        assert_eq!(
+            results[0]["locations"][0]["physicalLocation"]["region"]["startLine"],
+            42
+        );
+        assert!(results[1]["locations"][0]["physicalLocation"]
+            .get("region")
+            .is_none());
     }
 }
