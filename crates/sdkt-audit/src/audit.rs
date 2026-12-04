@@ -537,7 +537,7 @@ fn signature_returns_value(sig: &syn::Signature) -> bool {
 /// Build a `FnScan` for one function signature + body.
 fn fn_scan(sig: &syn::Signature, block: &syn::Block) -> FnScan {
     let mut scan = FnScan::new(sig.ident.to_string());
-    let start_line = sig.ident.span().start().line;
+    let start_line = sig.fn_token.span.start().line;
     if start_line > 0 {
         scan.line = Some(start_line);
     }
@@ -1102,5 +1102,39 @@ impl MyContract {
         let parsed: serde_json::Value = serde_json::from_str(&sarif_json).expect("valid JSON");
         let region = &parsed["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"];
         assert_eq!(region["startLine"], 8);
+    }
+
+    #[test]
+    fn multiline_signature_reports_signature_start_line() {
+        let src = r#"
+#[contractimpl]
+impl MyContract {
+    pub fn
+    initialize(env: Env) {
+        let _ = env;
+    }
+}
+"#;
+        let scans = scan_all_functions_str(src).expect("valid Rust source");
+        let init = scans
+            .iter()
+            .find(|s| s.fn_name == "MyContract::initialize")
+            .expect("initialize scan");
+        assert_eq!(init.line, Some(4));
+
+        let mut report = AuditReport {
+            findings: Vec::new(),
+            summary: AuditSummary::default(),
+        };
+        let mut reg = crate::registry::RuleRegistry::new();
+        reg.register_builtin_rules();
+        let ctx = AuditContext { spec: None };
+        reg.run_all(&scans, &ctx, &[], &mut report);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "AUTH-001")
+            .expect("AUTH-001 finding");
+        assert_eq!(finding.line, Some(4));
     }
 }
