@@ -10254,9 +10254,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             ("sorobanInclusionFee", &stats.soroban_inclusion_fee),
                             ("inclusionFee", &stats.inclusion_fee),
                         ] {
-                            if let (Some(tx), Some(ledgers)) =
-                                (&d.transaction_count, d.ledger_count)
-                            {
+                            if d.transaction_count.is_some() || d.ledger_count.is_some() {
+                                let tx = d.transaction_count.as_deref().unwrap_or("unknown");
+                                let ledgers = d
+                                    .ledger_count
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
                                 println!(
                                     "Sample size ({name}): {tx} transactions over {ledgers} ledgers"
                                 );
