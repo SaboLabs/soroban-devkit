@@ -108,6 +108,22 @@
   function beginSelection() { return ++selection; }
   function isCurrent(gen) { return gen === selection; }
 
+  // Deep link for bundled examples (?example=us_old): only the example key
+  // ever goes in the URL — never contract bytes or inspection payloads.
+  // No-op where location/history are unavailable (e.g. stub-DOM tests), and
+  // a replaceState failure (e.g. file://) must not break loading.
+  function setExampleParam(key) {
+    const loc = globalThis.location;
+    const hist = globalThis.history;
+    if (!loc || !hist || typeof hist.replaceState !== 'function') return;
+    try {
+      const url = new URL(loc.href);
+      if (key) url.searchParams.set('example', key);
+      else url.searchParams.delete('example');
+      hist.replaceState(null, '', url);
+    } catch { /* deep-linking is cosmetic; loading must not fail */ }
+  }
+
   function post(msg) {
     return new Promise((resolve, reject) => {
       const id = nextId++;
@@ -710,6 +726,9 @@
     if (!file) return;
     // A call without a token (direct upload path) claims a fresh selection.
     const g = gen !== undefined ? gen : beginSelection();
+    // A direct upload replaces any deep-linked example, so the URL must not
+    // keep claiming that example is on screen.
+    if (gen === undefined) setExampleParam(null);
     // Extension + content validation happens in inspect() after read; the
     // picker is restricted to .wasm already, but drops can bypass that.
     currentFile = file;
@@ -759,8 +778,11 @@
   }
 
   function loadExample(key) {
+    // Own-key check: inherited names (?example=constructor) are not examples
+    // and are ignored silently, like any unknown deep-link value.
+    if (!Object.prototype.hasOwnProperty.call(EXAMPLES, key)) return;
     const ex = EXAMPLES[key];
-    if (!ex) return;
+    setExampleParam(key);
     // Claim the selection slot now so a later click invalidates this fetch.
     const gen = beginSelection();
     if (key === 'us_new' && currentFile) {
@@ -823,6 +845,8 @@
       return;
     }
 
+    // A user-supplied URL is not the deep-linked example; clear the param.
+    setExampleParam(null);
     setStatus('loading', 'loading URL…');
     fetch(url).catch((err) => {
       throw new Error('Fetch failed (' + (err && err.message ? err.message : err) +
@@ -848,6 +872,7 @@
   function reset() {
     // Invalidate any in-flight fetch/inspection so it cannot re-render after reset.
     beginSelection();
+    setExampleParam(null);
     currentFile = null;
     currentBytes = null;
     candidateFile = null;
@@ -963,4 +988,11 @@
   post({ type: 'ping' }).then((payload) => {
     if (payload && payload.version) sdktVersion = payload.version;
   }).catch(() => {});
+
+  // Deep link: ?example=us_old loads that bundled example without a click.
+  // Missing or unknown values load nothing and show no error (loadExample
+  // validates the key against EXAMPLES).
+  const deepLinkExample =
+    new URLSearchParams(globalThis.location?.search || '').get('example');
+  if (deepLinkExample) loadExample(deepLinkExample);
 })();
