@@ -428,6 +428,15 @@ This command is read-only and its source is Soroban RPC `getTransactions`.
 It is not Horizon-backed account history (different API, different
 retention, different ordering).
 
+### Fetching dependencies
+
+`sdkt package fetch` records resolved dependencies in `sdkt.lock`,
+preserving any contract entries and deploy order already in a parseable
+lock. If `sdkt.lock` exists but cannot be parsed, fetch refuses to run:
+it exits 1 with an error naming `sdkt.lock` and leaves the file
+byte-identical, rather than silently replacing it with an empty lock.
+Fix or remove the corrupt lock, then re-run fetch.
+
 ### Synchronizing dependencies
 
 `sdkt package update` closes the package loop: `validate → fetch → update → verify`.

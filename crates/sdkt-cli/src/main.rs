@@ -13215,6 +13215,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|_| std::path::PathBuf::from(".sdkt-cache"));
                 let fetcher = sdkt_core::fetch::GitFetcher::new(cache);
 
+                // A present-but-unparseable sdkt.lock must never be silently
+                // replaced with an empty one: that would wipe the contract
+                // entries and deploy order it holds (#316). Refuse before
+                // fetching anything, leaving the file byte-identical. This
+                // matches `sdkt lock show`, which already reports the same
+                // file as a parse error (the lock-verify inconsistency was
+                // related, separate work, fixed under #317).
+                let existing_lock = if base.join(sdkt_core::lock::LOCK_FILE_NAME).exists() {
+                    match sdkt_core::lock::read_lock(base) {
+                        Ok(lock) => Some(lock),
+                        Err(e) => {
+                            eprintln!(
+                                "Error: refusing to fetch: existing {} could not be parsed ({e}); \
+                                 fix or remove it first — it has not been modified.",
+                                sdkt_core::lock::LOCK_FILE_NAME
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 if config.dependencies.is_empty() {
                     if fmt != OutputFormat::Json {
                         println!("No dependencies to fetch.");
@@ -13246,7 +13269,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 // one already exists; otherwise we generate a fresh lock.
                 {
                     use sdkt_core::lock::LockFile;
-                    let mut lock = sdkt_core::lock::read_lock(base).unwrap_or_else(|_| LockFile {
+                    // Reuse the lock parsed (and validated) above so its
+                    // contracts/deploy_order survive; only a genuinely
+                    // absent lock starts empty.
+                    let mut lock = existing_lock.unwrap_or_else(|| LockFile {
                         version: sdkt_core::lock::LOCK_VERSION,
                         deploy_order: vec![],
                         contracts: vec![],
