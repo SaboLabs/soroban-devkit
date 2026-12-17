@@ -169,8 +169,17 @@ sdkt audit contracts/token/src/lib.rs --rules target/debug/libmy_rule.so
 > rejected with a clear error.
 
 > **Load failure:** a plugin that fails to load (missing symbol, unreadable
-> file, invalid module) is skipped with a warning instead of aborting the
-> audit; the report lists it under `Plugins skipped` with the reason.
+> file, invalid module, ABI mismatch, unsupported artifact format) is skipped
+> with a warning naming the plugin and the error instead of aborting the
+> audit. The built-in rules and every other loaded plugin still run. The
+> report states both counts — `Rules loaded: 7 built-in, 1 plugin` and
+> `Plugins skipped: 1 (<plugin>: <reason>)` — and `--format json` carries the
+> same information in a `plugins` object (`loaded` count plus a `skipped`
+> list of `{id, error}`) whenever a plugin was loaded or skipped. Selecting
+> the same artifact twice loads it once, with a duplicate warning. The exit
+> code follows the audit findings (the `--fail-on` gate), never the plugin
+> load outcome: a run whose only plugin failed to load still audits with the
+> built-ins and exits 0 on a clean source.
 
 ## WebAssembly Plugins (Phase C)
 

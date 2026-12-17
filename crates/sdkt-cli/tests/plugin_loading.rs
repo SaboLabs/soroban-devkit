@@ -5,14 +5,10 @@
 //! built-in rules. Non-`plugins` builds skip this test (the behavior is covered
 //! by the default audit regression tests).
 
-#[cfg(any(feature = "plugins", feature = "wasm-plugins"))]
 use std::process::Command;
 
-#[cfg(any(feature = "plugins", feature = "wasm-plugins"))]
 use assert_cmd::cargo::CommandCargoExt;
-#[cfg(any(feature = "plugins", feature = "wasm-plugins"))]
 use assert_cmd::prelude::*;
-#[cfg(any(feature = "plugins", feature = "wasm-plugins"))]
 use predicates::prelude::*;
 
 /// Build the example plugin cdylib and return its path under `target/`.
@@ -66,6 +62,44 @@ fn build_broken_cdylib(dir: &std::path::Path) -> std::path::PathBuf {
         .status()
         .expect("failed to spawn rustc for broken plugin");
     assert!(status.success(), "broken cdylib build failed");
+    out
+}
+
+/// Build a cdylib exporting every required plugin symbol but reporting ABI
+/// major 99, so loading it fails with `AbiMismatch` (issue #385).
+#[cfg(feature = "plugins")]
+fn build_abi_mismatch_cdylib(dir: &std::path::Path) -> std::path::PathBuf {
+    let src = dir.join("abi_mismatch.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::os::raw::{c_char, c_int};
+#[no_mangle]
+pub extern "C" fn sdkt_plugin_abi_version() -> u32 { 99 << 16 }
+#[no_mangle]
+pub extern "C" fn sdkt_plugin_id() -> *const c_char { b"ABI-001\0".as_ptr() as *const c_char }
+#[no_mangle]
+pub extern "C" fn sdkt_plugin_severity() -> u32 { 1 }
+#[no_mangle]
+pub extern "C" fn sdkt_plugin_description() -> *const c_char {
+    b"abi mismatch fixture\0".as_ptr() as *const c_char
+}
+#[no_mangle]
+pub extern "C" fn sdkt_plugin_init(_source: *const c_char) -> c_int { 0 }
+#[no_mangle]
+pub extern "C" fn sdkt_plugin_check(_report: *mut std::ffi::c_void) -> c_int { 0 }
+"#,
+    )
+    .unwrap();
+    let out = dir.join("libabi_mismatch.so");
+    let rustc = std::path::PathBuf::from(env!("CARGO")).with_file_name("rustc");
+    let status = Command::new(&rustc)
+        .args(["--crate-type", "cdylib", "-o"])
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .expect("failed to spawn rustc for abi mismatch plugin");
+    assert!(status.success(), "abi mismatch cdylib build failed");
     out
 }
 
@@ -490,6 +524,194 @@ fn broken_wasm_plugin_warns_and_skips() {
             "Plugins skipped: 1 ({}: wasm runtime error",
             broken.display()
         )))
+        .stdout(predicate::str::contains("AUTH-001"));
+}
+
+#[cfg(feature = "plugins")]
+#[test]
+fn abi_mismatch_plugin_is_counted_as_skipped() {
+    // Issue #385: AbiMismatch keeps its warn-and-continue behaviour, but the
+    // skipped plugin must also appear in the report's skipped count/reasons
+    // like every other load failure — previously an ABI-mismatch-only run
+    // printed no `Rules loaded` / `Plugins skipped` lines at all.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let stale = build_abi_mismatch_cdylib(temp.path());
+
+    let src_tmp = tempfile::Builder::new().suffix(".rs").tempfile().unwrap();
+    std::fs::write(src_tmp.path(), "pub fn mint() {}").unwrap();
+
+    let mut cmd = Command::cargo_bin("sdkt").unwrap();
+    cmd.env("SDKT_PLUGIN_DIR", &store)
+        .env("SDKT_NETWORK_DIR", temp.path())
+        .args([
+            "audit",
+            src_tmp.path().to_str().unwrap(),
+            "--rules",
+            stale.to_str().unwrap(),
+        ]);
+
+    cmd.assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "Warning: skipping native plugin '{}': plugin ABI mismatch (plugin v99.x, host v1.x)",
+            stale.display()
+        )))
+        .stdout(predicate::str::contains(
+            "Rules loaded: 7 built-in, 0 plugins",
+        ))
+        .stdout(predicate::str::contains(format!(
+            "Plugins skipped: 1 ({}: plugin ABI mismatch (plugin v99.x, host v1.x)",
+            stale.display()
+        )))
+        // Built-ins still audit.
+        .stdout(predicate::str::contains("AUTH-001"));
+}
+
+#[cfg(feature = "plugins")]
+#[test]
+fn duplicate_plugin_is_loaded_once() {
+    // Issue #385 constraint: no plugin may be loaded twice. Selecting the
+    // same artifact twice used to report "2 plugins".
+    let plugin = build_example_plugin();
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+
+    let src_tmp = tempfile::Builder::new().suffix(".rs").tempfile().unwrap();
+    std::fs::write(src_tmp.path(), "pub fn sdkt_example_trigger_admin() {}").unwrap();
+
+    let mut cmd = Command::cargo_bin("sdkt").unwrap();
+    cmd.env("SDKT_PLUGIN_DIR", &store)
+        .env("SDKT_NETWORK_DIR", temp.path())
+        .args([
+            "audit",
+            src_tmp.path().to_str().unwrap(),
+            "--rules",
+            plugin.to_str().unwrap(),
+            "--rules",
+            plugin.to_str().unwrap(),
+        ]);
+
+    cmd.assert()
+        .success()
+        .stderr(predicate::str::contains("skipping duplicate plugin"))
+        .stdout(predicate::str::contains(
+            "Rules loaded: 7 built-in, 1 plugin",
+        ))
+        .stdout(predicate::str::contains("2 plugins").not())
+        .stdout(predicate::str::contains("EXAMPLE-001"));
+}
+
+#[cfg(feature = "plugins")]
+#[test]
+fn json_report_lists_loaded_and_skipped_plugins() {
+    // Issue #385: the audit output reports loaded and skipped counts. JSON
+    // consumers previously got no signal at all on stdout when a plugin was
+    // skipped; the `plugins` object carries both counts and skip reasons,
+    // and is omitted when no plugin was loaded or skipped.
+    let plugin = build_example_plugin();
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let broken = build_broken_cdylib(temp.path());
+
+    let src_tmp = tempfile::Builder::new().suffix(".rs").tempfile().unwrap();
+    std::fs::write(
+        src_tmp.path(),
+        "pub fn sdkt_example_trigger_admin() {}\npub fn mint() {}",
+    )
+    .unwrap();
+
+    let mut cmd = Command::cargo_bin("sdkt").unwrap();
+    cmd.env("SDKT_PLUGIN_DIR", &store)
+        .env("SDKT_NETWORK_DIR", temp.path())
+        .args([
+            "audit",
+            src_tmp.path().to_str().unwrap(),
+            "--rules",
+            plugin.to_str().unwrap(),
+            "--rules",
+            broken.to_str().unwrap(),
+            "--format",
+            "json",
+        ]);
+
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("\"plugins\""))
+        .stdout(predicate::str::contains("\"loaded\":1"))
+        .stdout(predicate::str::contains(format!(
+            "\"id\":\"{}\"",
+            broken.display()
+        )))
+        .stdout(predicate::str::contains("missing plugin symbol"))
+        .stdout(predicate::str::contains("EXAMPLE-001"))
+        .stdout(predicate::str::contains("AUTH-001"));
+
+    // Zero plugins loaded or skipped: no `plugins` key, output unchanged.
+    let clean_tmp = tempfile::Builder::new().suffix(".rs").tempfile().unwrap();
+    std::fs::write(
+        clean_tmp.path(),
+        "pub fn balance_of(who: Address) -> u32 { require_auth(); 0 }",
+    )
+    .unwrap();
+
+    let mut cmd = Command::cargo_bin("sdkt").unwrap();
+    cmd.env("SDKT_PLUGIN_DIR", &store)
+        .env("SDKT_NETWORK_DIR", temp.path())
+        .args([
+            "audit",
+            clean_tmp.path().to_str().unwrap(),
+            "--format",
+            "json",
+        ]);
+
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("\"plugins\"").not());
+}
+
+#[test]
+fn unsupported_rules_artifact_is_counted_as_skipped() {
+    // Issue #385: a `--rules` artifact skipped during selection (unsupported
+    // format) must be counted with its reason, not only warned about on
+    // stderr. Runs in every build: no plugin feature is needed to reject a
+    // `.txt` artifact.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let notes = temp.path().join("notes.txt");
+    std::fs::write(&notes, "not a plugin").unwrap();
+
+    let src_tmp = tempfile::Builder::new().suffix(".rs").tempfile().unwrap();
+    std::fs::write(src_tmp.path(), "pub fn mint() {}").unwrap();
+
+    let mut cmd = Command::cargo_bin("sdkt").unwrap();
+    cmd.env("SDKT_PLUGIN_DIR", &store)
+        .env("SDKT_NETWORK_DIR", temp.path())
+        .args([
+            "audit",
+            src_tmp.path().to_str().unwrap(),
+            "--rules",
+            notes.to_str().unwrap(),
+        ]);
+
+    cmd.assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "Warning: skipping plugin '{}': unsupported artifact format",
+            notes.display()
+        )))
+        .stdout(predicate::str::contains(
+            "Rules loaded: 7 built-in, 0 plugins",
+        ))
+        .stdout(predicate::str::contains(format!(
+            "Plugins skipped: 1 ({}: unsupported artifact format)",
+            notes.display()
+        )))
+        // Built-ins still audit.
         .stdout(predicate::str::contains("AUTH-001"));
 }
 
