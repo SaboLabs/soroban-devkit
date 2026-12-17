@@ -61,7 +61,7 @@
 
       <!-- dashboard mockup, PDF layout, real data -->
       <div class="min-w-0">
-        <p class="mb-2 font-mono text-[10px] uppercase tracking-[0.14em] text-slate-500">Illustrative layout · real campaign output</p>
+        <p class="mb-2 font-mono text-[10px] uppercase tracking-[0.14em] text-slate-500">Illustrative layout · abbreviated real campaign output</p>
         <div class="overflow-hidden rounded-2xl border border-[#0A1A2E] bg-[#000815] shadow-glow backdrop-blur-md">
           <div class="flex items-center gap-3 border-b border-[#060D16] bg-[#010916] px-4 py-2.5">
             <div class="flex gap-1.5" aria-hidden="true"><span class="h-2.5 w-2.5 rounded-full bg-[#ff5f57]"></span><span class="h-2.5 w-2.5 rounded-full bg-[#febc2e]"></span><span class="h-2.5 w-2.5 rounded-full bg-[#28ca42]"></span></div>
@@ -96,9 +96,9 @@
               </div>
 
               <div class="rounded-lg border border-[#08131F] bg-[#000612] p-3 font-mono text-[11px] leading-6 shadow-[0_0_40px_rgba(6,182,212,0.1)]">
-                <div class="text-accent">$ sdkt fuzz campaign us_new.wasm --seed 42 --cases 4 --expect-error hello:Auth:6</div>
-                <div class="text-slate-400">executed=4 passed=2 expected_errors=0 findings=2 skipped=0</div>
-                <div class="text-[#34D399]">evidence: completed=true minimized=2 deterministic=true</div>
+                <div class="text-accent">$ sdkt fuzz campaign us_new.wasm --seed 42 --cases 4 --expect-error hello:Auth:6 --artifact-dir ./artifacts</div>
+                <div class="text-slate-400">Campaign summary: executed=4 passed=2 expected_errors=0 findings=2 skipped=0</div>
+                <div class="text-[#34D399]">evidence: completed=true findings=2 minimized=2 replayed=0 deterministic=true</div>
               </div>
 
               <div>
@@ -202,8 +202,7 @@
     artifacts/finding-case0000-return_mismatch.json \
     --wasm us_new.wasm
 
-<span class="text-[#34D399]">REPRODUCED</span> reason=RETURN_MISMATCH
-canonical=819a2af1…37541</code></pre>
+<span class="text-[#34D399]">REPRODUCED</span> reason=RETURN_MISMATCH artifact_hash=acf02eb099cfc0713817cad570e96a458f254fa7d89bf07749f56af7290f0d4d observation_hash=f75974976541f47aca9440a8882aa7769ebf484f9a57dd7b8e0ac66085fd1560 canonical=9eefb2aa80a201209bbd657d2fc484b612347fe26e79a727704ccf862b08cc09</code></pre>
       </div>
     </div>
 
@@ -264,7 +263,7 @@ sdkt wasm inspect crates/sdkt-cli/tests/fixtures/us_old.wasm
 
 <span class="text-slate-600"># 3. audit contract source</span>
 sdkt audit examples/sample_token/src/lib.rs
-<span class="text-slate-600"># -&gt; [critical] AUTH-001 [SampleToken::admin_action]</span>
+<span class="text-slate-600"># -&gt; Severity: 1 critical, 0 warning, 0 info (1 total)</span>
 
 <span class="text-slate-600"># 4. first fuzz campaign</span>
 sdkt fuzz campaign crates/sdkt-cli/tests/fixtures/us_new.wasm --seed 42 --cases 4</code></pre>

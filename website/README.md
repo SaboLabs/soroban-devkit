@@ -27,8 +27,12 @@ repository:
 - Commands come from `crates/sdkt-cli/src/main.rs` (clap definitions) and were
   each checked with `sdkt <cmd> --help` (exit 0).
 - Terminal output blocks are copied from real local runs of
-  `sdkt --version`, `sdkt wasm inspect`, `sdkt diff --upgrade-safety`, and
-  `sdkt audit` against `crates/sdkt-cli/tests/fixtures/*.wasm`.
+  `sdkt --version`, `sdkt wasm inspect`, `sdkt diff --upgrade-safety`,
+  `sdkt audit`, `sdkt fuzz campaign`, and `sdkt fuzz replay` against
+  `crates/sdkt-cli/tests/fixtures/*.wasm`. A block that omits output lines
+  must be visibly marked as abbreviated, and every value shown (including
+  hashes) must appear verbatim in the real output — never paraphrased,
+  truncated, or invented.
 - The version shown is `2.7.0`, matching `[workspace.package] version` in
   the root `Cargo.toml`.
 - Release-card feature lists must come from the matching `CHANGELOG.md` section;
