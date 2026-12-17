@@ -509,7 +509,8 @@ without contacting any remote:
 - the cached git dependency checkouts under `.sdkt-cache/git/<cache_key>`.
 
 Each artifact carries a `package.json` descriptor (`PackageBundle`) recording the
-package `name`/`version`, the chosen `format`, the `sdkt.lock` sha256, and a
+package `name`/`version`, the chosen `format`, the artifact path (`out_path`,
+the same path `sdkt package pack` prints), the `sdkt.lock` sha256, and a
 per-dependency entry (`source`, `git_url`, `commit_sha`, `integrity`,
 `cache_key`, `version`) so the bundle can be verified offline.
 

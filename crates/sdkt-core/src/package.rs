@@ -717,12 +717,20 @@ pub fn pack(base: &Path, out: &Path, format: &str) -> Result<PackageBundle, Pack
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut bundle = PackageBundle {
+    // Resolve the final artifact path before serializing the descriptor so
+    // the shipped `package.json` records the same `out_path` the caller (and
+    // the CLI) reports, instead of an empty string (issue #320).
+    let final_out_path: PathBuf = if format == "tar.zst" {
+        out.join(format!("{}-{}.tar.zst", name, version))
+    } else {
+        staging.clone()
+    };
+    let bundle = PackageBundle {
         schema: "sdkt.package.bundle/v1".to_string(),
         name,
         version,
         format: format.to_string(),
-        out_path: String::new(),
+        out_path: final_out_path.to_string_lossy().to_string(),
         lock_sha256,
         entries,
         created_at,
@@ -730,8 +738,8 @@ pub fn pack(base: &Path, out: &Path, format: &str) -> Result<PackageBundle, Pack
     bundle.write_descriptor(&staging)?;
 
     // Materialize the final artifact.
-    let final_out_path: PathBuf = if format == "tar.zst" {
-        let tar_path = out.join(format!("{}-{}.tar.zst", bundle.name, bundle.version));
+    if format == "tar.zst" {
+        let tar_path = final_out_path;
         {
             let file = std::fs::File::create(&tar_path).map_err(|e| {
                 PackageError::Other(format!("create {}: {}", tar_path.display(), e))
@@ -754,12 +762,8 @@ pub fn pack(base: &Path, out: &Path, format: &str) -> Result<PackageBundle, Pack
         std::fs::remove_dir_all(&staging).map_err(|e| {
             PackageError::Other(format!("clean staging {}: {}", staging.display(), e))
         })?;
-        tar_path
-    } else {
-        staging
-    };
+    }
 
-    bundle.out_path = final_out_path.to_string_lossy().to_string();
     Ok(bundle)
 }
 
@@ -1575,6 +1579,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&out);
         let _ = std::fs::remove_dir_all(&reconstruct);
+    }
+
+    #[test]
+    fn pack_descriptor_records_artifact_out_path_for_both_formats() {
+        // Issue #320: the descriptor shipped inside the bundle must record
+        // the same artifact path the pack call reports (and the CLI prints),
+        // not an empty string.
+        let src = temp_dir("m320-src");
+        git_repo_with_tag(&src, "v1.0.0");
+        let url = src.to_string_lossy().replace('\\', "/");
+        let base = temp_dir("m320-base");
+        setup_packed_project(&base, &url);
+
+        // dir: read package.json from the produced directory tree.
+        let out_dir = temp_dir("m320-out-dir");
+        let bundle = pack(&base, &out_dir, "dir").expect("pack dir");
+        assert!(!bundle.out_path.is_empty());
+        let desc = std::fs::read_to_string(Path::new(&bundle.out_path).join("package.json"))
+            .expect("read dir descriptor");
+        let recorded: PackageBundle = serde_json::from_str(&desc).expect("parse dir descriptor");
+        assert_eq!(
+            recorded.out_path, bundle.out_path,
+            "dir descriptor out_path must equal the reported artifact path"
+        );
+        assert_eq!(
+            recorded, bundle,
+            "dir descriptor must match the reported bundle in every field"
+        );
+
+        // tar.zst: read package.json from inside the archive itself.
+        let out_tar = temp_dir("m320-out-tar");
+        let bundle = pack(&base, &out_tar, "tar.zst").expect("pack tar.zst");
+        assert!(!bundle.out_path.is_empty());
+        let file = std::fs::File::open(&bundle.out_path).expect("open tarball");
+        let decoder = zstd::Decoder::new(file).expect("zstd decoder");
+        let mut archive = tar::Archive::new(decoder);
+        let mut desc = None;
+        for entry in archive.entries().expect("tar entries") {
+            let mut entry = entry.expect("tar entry");
+            let path = entry.path().expect("entry path").into_owned();
+            if path == Path::new("package.json") || path == Path::new("./package.json") {
+                use std::io::Read;
+                let mut text = String::new();
+                entry.read_to_string(&mut text).expect("read descriptor");
+                desc = Some(text);
+                break;
+            }
+        }
+        let desc = desc.expect("package.json inside tar.zst archive");
+        let recorded: PackageBundle = serde_json::from_str(&desc).expect("parse tar descriptor");
+        assert_eq!(
+            recorded.out_path, bundle.out_path,
+            "tar.zst descriptor out_path must equal the reported artifact path"
+        );
+        assert_eq!(
+            recorded, bundle,
+            "tar.zst descriptor must match the reported bundle in every field"
+        );
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&out_tar);
     }
 
     #[test]
