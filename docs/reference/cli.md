@@ -1346,6 +1346,15 @@ Each contract function becomes a `*Call` struct with:
 The output is deterministic: the same input WASM always produces
 byte-identical source, suitable for checking generated files into a repo.
 
+If two function names Pascal-case to the same type name (for example
+`do_a` and `do__a`, both `DoACall`), the first function in spec order
+keeps the plain name and each later colliding function gets a
+deterministic `H<hash>` suffix — the FNV-1a hash of its real function
+name — before the `Call`/`Output` suffix (for example
+`DoAHc5328daa9aaef1f1Call`). The `NAME` constant and `args()` encoding
+always carry the real function name, and output for contracts without
+name collisions is unchanged.
+
 ### Supported types (core subset)
 
 Parameters and single return values of these primitive types are supported:
