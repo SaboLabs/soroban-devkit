@@ -9874,18 +9874,27 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 .into_iter()
                                 .collect();
                             let decoded = decode_event_topics(&spec, &topic_scvals, &data_scvals);
-                            serde_json::json!({
-                                "contract_id": ev.contract_id,
-                                "ledger": ev.ledger,
-                                "topics": ev.topics,
-                                "value": ev.value,
-                                "decoded": decoded.iter().map(|d| serde_json::json!({
-                                    "raw": d.raw,
-                                    "label": d.label,
-                                    "matched_type": d.matched_type,
-                                    "fields": d.fields
-                                })).collect::<Vec<_>>()
-                            })
+                            // Serialize the event itself so this path reports
+                            // exactly the fields the raw JSON path does
+                            // (including id/tx_hash when the RPC sent them),
+                            // then attach the ABI decoding alongside.
+                            let mut event_json =
+                                serde_json::to_value(ev).unwrap_or_else(|_| serde_json::json!({}));
+                            if let Some(obj) = event_json.as_object_mut() {
+                                obj.insert(
+                                    "decoded".to_string(),
+                                    serde_json::json!(decoded
+                                        .iter()
+                                        .map(|d| serde_json::json!({
+                                            "raw": d.raw,
+                                            "label": d.label,
+                                            "matched_type": d.matched_type,
+                                            "fields": d.fields
+                                        }))
+                                        .collect::<Vec<_>>()),
+                                );
+                            }
+                            event_json
                         })
                         .collect();
                     let json_str = serde_json::to_string(&decoded_events)?;
