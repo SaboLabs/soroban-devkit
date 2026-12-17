@@ -3236,7 +3236,9 @@ async fn run_release_security(audit_paths: &[String], disable: &[String]) -> Sec
         match sdkt_audit::audit_source_with(&source, &disabled_refs) {
             Ok(report) => {
                 for f in &report.findings {
-                    aggregate.add(f.clone());
+                    let mut finding = f.clone();
+                    finding.file = Some(source_path.display().to_string());
+                    aggregate.add(finding);
                 }
             }
             Err(_) => {
