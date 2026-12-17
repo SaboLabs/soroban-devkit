@@ -37,7 +37,9 @@ pub use events::{
     PaginatedEvents, PaginationOptions, TopicFilter, DEFAULT_ALL_PAGES_MAX, TOPIC_WILDCARD_ONE,
     TOPIC_WILDCARD_REST,
 };
-pub use fee::{estimate_dynamic_fee, get_fee_stats, FeeDistribution, FeeStats};
+pub use fee::{
+    estimate_dynamic_fee, estimate_dynamic_fee_with_stats, get_fee_stats, FeeDistribution, FeeStats,
+};
 pub use inspect::{
     inspect_contract, probe_deployed_executable, resolve_external_executable, ContractInspection,
     DeployedExecutable, ExecutableResolutionError, StorageKeyInfo, TtlInfoSummary,
