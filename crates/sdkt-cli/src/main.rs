@@ -6,9 +6,9 @@ use sdkt_core::{ContractConfig, DevKitConfig, OutputFormat};
 use sdkt_rpc::inspect::StorageSummary;
 use sdkt_rpc::wasm::get_wasm_bytecode;
 use sdkt_rpc::{
-    estimate_dynamic_fee, extend_footprint, first_topic_filter, get_account_transactions,
-    get_contract_events_page, get_contract_events_paginated, get_next_sequence,
-    get_ttl_info_for_keys, get_wasm_metadata, inspect_account, inspect_contract,
+    estimate_dynamic_fee_with_stats, extend_footprint, first_topic_filter,
+    get_account_transactions, get_contract_events_page, get_contract_events_paginated,
+    get_next_sequence, get_ttl_info_for_keys, get_wasm_metadata, inspect_account, inspect_contract,
     inspect_transaction, read_contract_state, restore_footprint, simulate_transaction,
     AccountTransactionsOptions, GetEventsPagination, PaginationOptions, SorobanRpcClient,
     StorageKeyInfo, TtlInfoSummary,
@@ -10167,14 +10167,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     multiplier_override: None,
                 };
 
+                let mut fee_stats = None;
                 let (stroops, xlm) = if rpc {
                     let client = resolve_rpc_client(
                         net.rpc_url.clone(),
                         net.network_passphrase.clone(),
                         net.network_profile.clone(),
                     );
-                    match estimate_dynamic_fee(&client, fee_config).await {
-                        Ok(result) => result,
+                    match estimate_dynamic_fee_with_stats(&client, fee_config).await {
+                        Ok((stroops, xlm, stats)) => {
+                            fee_stats = Some(stats);
+                            (stroops, xlm)
+                        }
                         Err(e) => {
                             eprintln!("Error fetching RPC fee stats: {}", e);
                             std::process::exit(1);
@@ -10214,7 +10218,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 if fmt == OutputFormat::Json {
-                    println!("{{\"stroops\":{},\"xlm\":\"{}\"}}", stroops, xlm);
+                    match &fee_stats {
+                        Some(stats) => {
+                            let sample = |d: &sdkt_rpc::FeeDistribution| {
+                                serde_json::json!({
+                                    "transactionCount": d.transaction_count,
+                                    "ledgerCount": d.ledger_count,
+                                })
+                            };
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "stroops": stroops,
+                                    "xlm": xlm,
+                                    "sampleSize": {
+                                        "sorobanInclusionFee": sample(&stats.soroban_inclusion_fee),
+                                        "inclusionFee": sample(&stats.inclusion_fee),
+                                    },
+                                })
+                            );
+                        }
+                        None => {
+                            println!("{{\"stroops\":{},\"xlm\":\"{}\"}}", stroops, xlm);
+                        }
+                    }
                 } else {
                     println!("Fee Estimate ({}):", network_kind);
                     if rpc {
@@ -10222,6 +10249,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     println!("Stroops: {}", stroops);
                     println!("XLM: {}", xlm);
+                    if let Some(stats) = &fee_stats {
+                        for (name, d) in [
+                            ("sorobanInclusionFee", &stats.soroban_inclusion_fee),
+                            ("inclusionFee", &stats.inclusion_fee),
+                        ] {
+                            if let (Some(tx), Some(ledgers)) =
+                                (&d.transaction_count, d.ledger_count)
+                            {
+                                println!(
+                                    "Sample size ({name}): {tx} transactions over {ledgers} ledgers"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         },

@@ -170,6 +170,15 @@ sdkt
 │
 ├── fee
 │   └── estimate              (manual value entry, type-prefixed)
+│                             With `--rpc`, the estimate also reports the
+│                             `getFeeStats` sample size behind it:
+│                             `transactionCount` / `ledgerCount` for both
+│                             `sorobanInclusionFee` and `inclusionFee`
+│                             (pretty: `Sample size (...)` lines; JSON:
+│                             a `sampleSize` object). A distribution
+│                             computed from few transactions is therefore
+│                             visible instead of looking as confident as
+│                             one computed from hundreds.
 │
 ├── wasm
 │   ├── inspect <file.wasm>  Offline inspection of a local WASM file (sections, exports, spec)
