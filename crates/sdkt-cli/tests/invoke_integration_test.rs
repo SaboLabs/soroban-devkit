@@ -851,3 +851,160 @@ fn invoke_without_default_identity_suggests_identity_default() {
         .failure()
         .stderr(predicates::str::contains("sdkt identity default"));
 }
+
+// ---------- --args-file (#509) ----------
+
+fn invoke_build_only_envelope(dir: &std::path::Path, extra: &[&str]) -> String {
+    let mut args = vec![
+        "invoke",
+        VALID_CONTRACT,
+        "set_values",
+        "--identity",
+        "alice",
+        "--network-profile",
+        "mocknet",
+        "--build-only",
+        "--format",
+        "json",
+    ];
+    args.extend_from_slice(extra);
+    let output = sdkt_isolated(dir).args(&args).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    parsed["envelopeXdr"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn invoke_args_file_matches_equivalent_argv_and_ordering() {
+    let dir = tempdir().unwrap();
+    generate_identity(dir.path(), "alice");
+    let (url, seen) = mock_rpc_server(false);
+    add_mock_profile(dir.path(), &url);
+
+    // Ordering: --args, then --args-json, then --args-file contents.
+    let argv_envelope = invoke_build_only_envelope(
+        dir.path(),
+        &[
+            "--args",
+            "u32:1",
+            "--args-json",
+            "[true, 2, [3, 4], \"hello\"]",
+        ],
+    );
+
+    let args_path = dir.path().join("args.json");
+    std::fs::write(&args_path, r#"["u32:2", [3, 4], "hello"]"#).unwrap();
+    let file_envelope = invoke_build_only_envelope(
+        dir.path(),
+        &[
+            "--args",
+            "u32:1",
+            "--args-json",
+            "[true]",
+            "--args-file",
+            args_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        argv_envelope, file_envelope,
+        "file invoke must encode identical args"
+    );
+
+    // Multiple files concatenate in flag order.
+    let first = dir.path().join("first.json");
+    let second = dir.path().join("second.json");
+    std::fs::write(&first, r#"["u32:2", [3, 4]]"#).unwrap();
+    std::fs::write(&second, r#"["hello"]"#).unwrap();
+    let multi_envelope = invoke_build_only_envelope(
+        dir.path(),
+        &[
+            "--args",
+            "u32:1",
+            "--args-json",
+            "[true]",
+            "--args-file",
+            first.to_str().unwrap(),
+            "--args-file",
+            second.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        argv_envelope, multi_envelope,
+        "multiple files must concatenate in order"
+    );
+
+    let methods = seen.lock().unwrap().join(",");
+    assert!(
+        !methods.contains("sendTransaction"),
+        "build-only must not submit: {methods}"
+    );
+}
+
+#[test]
+fn invoke_args_file_failure_modes_name_the_file_and_submit_nothing() {
+    let dir = tempdir().unwrap();
+    generate_identity(dir.path(), "alice");
+    let (url, seen) = mock_rpc_server(false);
+    add_mock_profile(dir.path(), &url);
+
+    let cases: Vec<(String, Option<&str>)> = vec![
+        ("missing-args.json".to_string(), None),
+        ("invalid.json".to_string(), Some("{not json")),
+        ("not-array.json".to_string(), Some(r#"{"u32": 1}"#)),
+        (
+            "bad-typed.json".to_string(),
+            Some(r#"["u32:not_a_number"]"#),
+        ),
+        ("bad-composite.json".to_string(), Some("[1.5]")),
+    ];
+    for (name, content) in cases {
+        let path = dir.path().join(&name);
+        if let Some(content) = content {
+            std::fs::write(&path, content).unwrap();
+        }
+        let output = sdkt_isolated(dir.path())
+            .args([
+                "invoke",
+                VALID_CONTRACT,
+                "set_values",
+                "--identity",
+                "alice",
+                "--network-profile",
+                "mocknet",
+                "--args-file",
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{name} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&name),
+            "error must name the file {name}: {stderr}"
+        );
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a malformed args file must fail before any RPC request"
+    );
+}
+
+#[test]
+fn invoke_help_documents_args_file() {
+    let dir = tempdir().unwrap();
+    let output = sdkt_isolated(dir.path())
+        .args(["invoke", "--help"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--args-file"), "help: {stdout}");
+    assert!(
+        stdout.contains("JSON array"),
+        "help must document the file format: {stdout}"
+    );
+}

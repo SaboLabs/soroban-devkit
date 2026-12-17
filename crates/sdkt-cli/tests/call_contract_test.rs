@@ -786,3 +786,171 @@ fn call_batch_resolves_deployment_alias_and_rejects_unknown_before_rpc() {
         .stderr(predicates::str::contains("@missing-batch"))
         .stderr(predicates::str::contains("mocknet"));
 }
+
+// ---------- --args-file (#509) ----------
+
+/// Mock server that records the raw request it received.
+fn mock_http_server_capturing(
+    body: &str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{}", addr);
+    let response_body = body.to_string();
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let seen_thread = seen.clone();
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut sock = match conn {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let mut buf = [0u8; 16384];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            seen_thread
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = sock.write_all(header.as_bytes());
+        }
+    });
+    thread::sleep(Duration::from_millis(50));
+    (url, seen)
+}
+
+fn extract_transaction(req: &str) -> String {
+    let idx = req.find("\"transaction\"").expect("transaction field");
+    let rest = &req[idx + 13..];
+    let start = rest.find('"').unwrap() + 1;
+    let end = rest[start..].find('"').unwrap();
+    rest[start..start + end].to_string()
+}
+
+fn run_call_capturing(dir: &std::path::Path, extra: &[&str]) -> String {
+    let (rpc_url, seen) = mock_http_server_capturing(MOCK_SIM_OK);
+    add_mock_profile(dir, &rpc_url);
+    let mut args = vec![
+        "call",
+        VALID_CONTRACT,
+        "set_values",
+        "--network-profile",
+        "mocknet",
+    ];
+    args.extend_from_slice(extra);
+    sdkt_isolated(dir).args(&args).assert().success();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 1, "exactly one simulation request");
+    extract_transaction(&requests[0])
+}
+
+#[test]
+fn call_args_file_matches_equivalent_argv_and_ordering() {
+    // Ordering: --args, then --args-json, then --args-file contents.
+    let dir_argv = tempdir().unwrap();
+    let argv_tx = run_call_capturing(
+        dir_argv.path(),
+        &[
+            "--args",
+            "u32:1",
+            "--args-json",
+            "[true, 2, [3, 4], \"hello\"]",
+        ],
+    );
+
+    let dir_file = tempdir().unwrap();
+    let args_path = dir_file.path().join("args.json");
+    std::fs::write(&args_path, r#"["u32:2", [3, 4], "hello"]"#).unwrap();
+    let file_tx = run_call_capturing(
+        dir_file.path(),
+        &[
+            "--args",
+            "u32:1",
+            "--args-json",
+            "[true]",
+            "--args-file",
+            args_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(argv_tx, file_tx, "file call must encode identical args");
+
+    // Multiple files concatenate in flag order.
+    let dir_multi = tempdir().unwrap();
+    let first = dir_multi.path().join("first.json");
+    let second = dir_multi.path().join("second.json");
+    std::fs::write(&first, r#"["u32:2", [3, 4]]"#).unwrap();
+    std::fs::write(&second, r#"["hello"]"#).unwrap();
+    let multi_tx = run_call_capturing(
+        dir_multi.path(),
+        &[
+            "--args",
+            "u32:1",
+            "--args-json",
+            "[true]",
+            "--args-file",
+            first.to_str().unwrap(),
+            "--args-file",
+            second.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        argv_tx, multi_tx,
+        "multiple files must concatenate in order"
+    );
+}
+
+#[test]
+fn call_args_file_failure_modes_name_the_file() {
+    let dir = tempdir().unwrap();
+    let cases: Vec<(String, Option<&str>)> = vec![
+        ("missing-args.json".to_string(), None),
+        ("invalid.json".to_string(), Some("{not json")),
+        ("not-array.json".to_string(), Some(r#"{"u32": 1}"#)),
+        (
+            "bad-typed.json".to_string(),
+            Some(r#"["u32:not_a_number"]"#),
+        ),
+        ("bad-composite.json".to_string(), Some("[1.5]")),
+    ];
+    for (name, content) in cases {
+        let path = dir.path().join(&name);
+        if let Some(content) = content {
+            std::fs::write(&path, content).unwrap();
+        }
+        let output = sdkt_isolated(dir.path())
+            .args([
+                "call",
+                VALID_CONTRACT,
+                "set_values",
+                "--args-file",
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{name} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&name),
+            "error must name the file {name}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn call_help_documents_args_file() {
+    let dir = tempdir().unwrap();
+    let output = sdkt_isolated(dir.path())
+        .args(["call", "--help"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--args-file"), "help: {stdout}");
+    assert!(
+        stdout.contains("JSON array"),
+        "help must document the file format: {stdout}"
+    );
+}
