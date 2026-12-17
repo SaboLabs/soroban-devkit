@@ -6762,11 +6762,20 @@ async fn run_upgrade_safety(
     Ok(())
 }
 
+/// Directory names pruned during recursive source discovery: build output
+/// (`target`, `node_modules`) and VCS internals (`.git`) hold generated or
+/// vendored `.rs` files that are not the project's own sources. Auditing
+/// them wastes time and reports findings against code the operator does
+/// not own. Matched by name at any depth.
+const SKIPPED_DISCOVERY_DIRS: &[&str] = &["target", ".git", "node_modules"];
+
 fn collect_rust_sources(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
     if path.is_file() {
         // Preserve the single-file audit behavior for explicitly supplied source
         // files, including temporary files without a `.rs` extension. Directory
-        // discovery below remains restricted to Rust source files.
+        // discovery below remains restricted to Rust source files. An
+        // explicitly supplied file is audited even inside a skipped
+        // directory (e.g. a generated file under `target/` passed directly).
         return Ok(vec![path.to_path_buf()]);
     }
 
@@ -6778,6 +6787,9 @@ fn collect_rust_sources(path: &std::path::Path) -> Result<Vec<std::path::PathBuf
     }
 
     let mut files = Vec::new();
+    // The supplied root itself is always traversed, even if it is named
+    // like a skipped directory — the operator pointed at it explicitly.
+    // Only directories discovered below it are pruned by name.
     let mut stack = vec![path.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
@@ -6787,6 +6799,13 @@ fn collect_rust_sources(path: &std::path::Path) -> Result<Vec<std::path::PathBuf
             let file_type = entry.file_type()?;
 
             if file_type.is_dir() {
+                let name = entry.file_name();
+                if SKIPPED_DISCOVERY_DIRS
+                    .iter()
+                    .any(|skipped| name.as_os_str() == *skipped)
+                {
+                    continue;
+                }
                 stack.push(entry_path);
             } else if file_type.is_file() && entry_path.extension().is_some_and(|ext| ext == "rs") {
                 files.push(entry_path);
@@ -6796,6 +6815,67 @@ fn collect_rust_sources(path: &std::path::Path) -> Result<Vec<std::path::PathBuf
 
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod collect_rust_sources_tests {
+    use super::*;
+
+    fn fixture_tree(label: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "sdkt-collect-sources-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in [
+            "src/lib.rs",
+            "src/nested/mod.rs",
+            "target/debug/build/pkg/out/generated.rs",
+            "crates/inner/target/release/generated.rs",
+            "crates/inner/src/lib.rs",
+            ".git/hooks/sample.rs",
+            "node_modules/dep/index.rs",
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "// fixture\n").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn directory_discovery_skips_generated_and_vcs_dirs_at_any_depth() {
+        let root = fixture_tree("skip");
+        let discovered = collect_rust_sources(&root).expect("discovery succeeds");
+        let relative: Vec<String> = discovered
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            relative,
+            vec![
+                "crates/inner/src/lib.rs".to_string(),
+                "src/lib.rs".to_string(),
+                "src/nested/mod.rs".to_string(),
+            ],
+            "only project sources, in deterministic sorted order"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicitly_supplied_file_inside_skipped_dir_is_still_collected() {
+        let root = fixture_tree("explicit");
+        let generated = root.join("target/debug/build/pkg/out/generated.rs");
+        let discovered = collect_rust_sources(&generated).expect("single file succeeds");
+        assert_eq!(discovered, vec![generated]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
