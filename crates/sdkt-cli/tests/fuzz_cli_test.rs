@@ -244,6 +244,116 @@ fn cli_replay_reproduces_and_exits_zero() {
     .stdout(predicate::str::contains("RETURN_MISMATCH"));
 }
 
+/// Produce one finding artifact via a short campaign, as the replay tests
+/// above do inline.
+fn produce_artifact(label: &str, seed: &str) -> PathBuf {
+    let out = temp_dir(label);
+    fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "4",
+        "--seed",
+        seed,
+        "--expect-error",
+        "hello:Storage:3",
+        "--artifact-dir",
+        out.to_str().unwrap(),
+    ])
+    .assert()
+    .failure()
+    .code(1);
+
+    std::fs::read_dir(&out)
+        .expect("dir readable")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("finding-") && n.ends_with(".json"))
+        })
+        .expect("at least one finding artifact")
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Replay --format json / jsonl (#328): same verdict, machine-readable;
+//     an unknown format is a usage error. Pretty/default output is pinned
+//     by cli_replay_reproduces_and_exits_zero above.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_replay_format_json_prints_parseable_verdict() {
+    let artifact = produce_artifact("replay-json", "17");
+
+    let output = fuzz(&[
+        "replay",
+        artifact.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .success()
+    .code(0)
+    .get_output()
+    .stdout
+    .clone();
+
+    let stdout = String::from_utf8_lossy(&output);
+    let verdict: Value = serde_json::from_str(stdout.trim()).expect("stdout is one JSON object");
+    assert_eq!(verdict["result"], "reproduced");
+    assert_eq!(verdict["reason_code"], "RETURN_MISMATCH");
+    assert!(verdict["canonical_hash"].is_string());
+}
+
+#[test]
+fn cli_replay_format_jsonl_prints_one_json_object() {
+    let artifact = produce_artifact("replay-jsonl", "19");
+
+    let output = fuzz(&[
+        "replay",
+        artifact.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+        "--format",
+        "jsonl",
+    ])
+    .assert()
+    .success()
+    .code(0)
+    .get_output()
+    .stdout
+    .clone();
+
+    let stdout = String::from_utf8_lossy(&output);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "jsonl replay prints exactly one object: {stdout}"
+    );
+    let verdict: Value = serde_json::from_str(lines[0]).expect("line is a JSON object");
+    assert_eq!(verdict["result"], "reproduced");
+}
+
+#[test]
+fn cli_replay_bad_format_is_usage_error() {
+    let artifact = produce_artifact("replay-bad-format", "23");
+
+    fuzz(&[
+        "replay",
+        artifact.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+        "--format",
+        "nope",
+    ])
+    .assert()
+    .failure()
+    .code(2)
+    .stderr(predicate::str::contains("invalid format 'nope'"));
+}
+
 // ---------------------------------------------------------------------------
 // 5. Replay with the wrong WASM: invalid input, exit 2 (never a finding)
 // ---------------------------------------------------------------------------
