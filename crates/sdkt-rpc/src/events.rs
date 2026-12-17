@@ -11,6 +11,30 @@ pub struct ContractEvent {
     pub ledger: Option<u32>,
     pub topics: Vec<String>,
     pub value: Option<String>,
+    /// Event type as reported by the RPC (`contract`, `system`, or
+    /// `diagnostic`). `None` when the node omits it.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+    /// TOID-based unique event identifier assigned by the RPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Hash of the transaction that emitted this event — the stable key for
+    /// correlating an event back to its transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+    /// Close time of the ledger the event was emitted in (RFC 3339), as
+    /// reported by the RPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_closed_at: Option<String>,
+    /// Index of the emitting transaction within its ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_index: Option<u32>,
+    /// Index of the emitting operation within its transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_index: Option<u32>,
+    /// Whether the event was emitted inside a successful contract call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_successful_contract_call: Option<bool>,
 }
 
 /// One RPC topic filter: a list of per-position segment matchers, where each
@@ -141,6 +165,15 @@ struct GetEventsResponse {
     /// Latest ledger known to the RPC at query time.
     #[serde(default, rename = "latestLedger")]
     latest_ledger: Option<u32>,
+    /// Oldest ledger the RPC still retains event history for.
+    #[serde(default, rename = "oldestLedger")]
+    oldest_ledger: Option<u32>,
+    /// Close time of `latestLedger` (unix seconds, as a string).
+    #[serde(default, rename = "latestLedgerCloseTime")]
+    latest_ledger_close_time: Option<String>,
+    /// Close time of `oldestLedger` (unix seconds, as a string).
+    #[serde(default, rename = "oldestLedgerCloseTime")]
+    oldest_ledger_close_time: Option<String>,
 }
 
 /// Result of a (possibly multi-page) `getEvents` query.
@@ -161,6 +194,15 @@ pub struct PaginatedEvents {
     pub next_cursor: Option<String>,
     /// Latest ledger reported by the RPC on the last fetched page.
     pub latest_ledger: Option<u32>,
+    /// Oldest ledger the RPC reported retaining event history for, on the
+    /// last fetched page.
+    pub oldest_ledger: Option<u32>,
+    /// Close time of the latest ledger (unix seconds, as a string),
+    /// reported on the last fetched page.
+    pub latest_ledger_close_time: Option<String>,
+    /// Close time of the oldest retained ledger (unix seconds, as a
+    /// string), reported on the last fetched page.
+    pub oldest_ledger_close_time: Option<String>,
     /// Number of `getEvents` requests issued.
     pub pages_fetched: usize,
 }
@@ -236,6 +278,41 @@ struct RpcEvent {
     // The RPC returns `value` as a base64-encoded XDR *string* (not an object with
     // an `xdr` field), so it maps directly onto `ContractEvent.value: Option<String>`.
     value: String,
+    // The remaining per-event fields the protocol returns. All optional with
+    // defaults so a node that omits any of them still decodes; unknown future
+    // fields are ignored by serde rather than failing the decode.
+    #[serde(default, rename = "type")]
+    event_type: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "txHash")]
+    tx_hash: Option<String>,
+    #[serde(default, rename = "ledgerClosedAt")]
+    ledger_closed_at: Option<String>,
+    #[serde(default, rename = "transactionIndex")]
+    transaction_index: Option<u32>,
+    #[serde(default, rename = "operationIndex")]
+    operation_index: Option<u32>,
+    #[serde(default, rename = "inSuccessfulContractCall")]
+    in_successful_contract_call: Option<bool>,
+}
+
+impl From<RpcEvent> for ContractEvent {
+    fn from(ev: RpcEvent) -> Self {
+        ContractEvent {
+            contract_id: ev.contractId,
+            ledger: Some(ev.ledger),
+            topics: ev.topic,
+            value: Some(ev.value),
+            event_type: ev.event_type,
+            id: ev.id,
+            tx_hash: ev.tx_hash,
+            ledger_closed_at: ev.ledger_closed_at,
+            transaction_index: ev.transaction_index,
+            operation_index: ev.operation_index,
+            in_successful_contract_call: ev.in_successful_contract_call,
+        }
+    }
 }
 
 /// Resolve the start and end ledger query range.
@@ -272,12 +349,15 @@ pub fn resolve_ledger_range(
     Ok((start, end_ledger))
 }
 
-/// One raw `getEvents` page: the mapped events plus the RPC's continuation
-/// token and latest ledger (both `None` when the RPC omits them).
+/// One raw `getEvents` page: the mapped events plus the response-level
+/// fields the RPC reported (each `None` when the RPC omits it).
 struct EventsPage {
     events: Vec<ContractEvent>,
     next_cursor: Option<String>,
     latest_ledger: Option<u32>,
+    oldest_ledger: Option<u32>,
+    latest_ledger_close_time: Option<String>,
+    oldest_ledger_close_time: Option<String>,
 }
 
 async fn fetch_events_page(
@@ -286,21 +366,16 @@ async fn fetch_events_page(
 ) -> Result<EventsPage, RpcError> {
     let result: GetEventsResponse = client.request("getEvents", request).await?;
 
-    let mut contract_events = Vec::with_capacity(result.events.len());
-    for ev in result.events {
-        contract_events.push(ContractEvent {
-            contract_id: ev.contractId,
-            ledger: Some(ev.ledger),
-            topics: ev.topic,
-            value: Some(ev.value),
-        });
-    }
+    let contract_events = result.events.into_iter().map(ContractEvent::from).collect();
 
     Ok(EventsPage {
         events: contract_events,
         // An empty cursor carries no continuation; treat it as exhausted.
         next_cursor: result.cursor.filter(|cursor| !cursor.is_empty()),
         latest_ledger: result.latest_ledger,
+        oldest_ledger: result.oldest_ledger,
+        latest_ledger_close_time: result.latest_ledger_close_time,
+        oldest_ledger_close_time: result.oldest_ledger_close_time,
     })
 }
 
@@ -479,6 +554,9 @@ pub async fn get_contract_events_page(
         events,
         next_cursor,
         latest_ledger: page.latest_ledger,
+        oldest_ledger: page.oldest_ledger,
+        latest_ledger_close_time: page.latest_ledger_close_time,
+        oldest_ledger_close_time: page.oldest_ledger_close_time,
         pages_fetched: 1,
     })
 }
@@ -584,6 +662,9 @@ pub async fn get_contract_events_paginated(
     let mut events = Vec::new();
     let mut next_cursor = options.cursor.clone();
     let mut latest_ledger = None;
+    let mut oldest_ledger = None;
+    let mut latest_ledger_close_time = None;
+    let mut oldest_ledger_close_time = None;
     let mut pages_fetched = 0;
 
     for _ in 0..options.max_pages {
@@ -615,6 +696,9 @@ pub async fn get_contract_events_paginated(
         let page = fetch_events_page(client, request).await?;
         pages_fetched += 1;
         latest_ledger = page.latest_ledger;
+        oldest_ledger = page.oldest_ledger;
+        latest_ledger_close_time = page.latest_ledger_close_time.clone();
+        oldest_ledger_close_time = page.oldest_ledger_close_time.clone();
 
         // Drop events past the inclusive end bound. Ledgers arrive in
         // order, so once such an event appears the scan has passed the
@@ -722,6 +806,9 @@ pub async fn get_contract_events_paginated(
         events,
         next_cursor,
         latest_ledger,
+        oldest_ledger,
+        latest_ledger_close_time,
+        oldest_ledger_close_time,
         pages_fetched,
     })
 }
@@ -1017,6 +1104,121 @@ mod tests {
         let legacy: GetEventsResponse = serde_json::from_str(r#"{"events":[]}"#).unwrap();
         assert_eq!(legacy.cursor, None);
         assert_eq!(legacy.latest_ledger, None);
+    }
+
+    /// Full-field `getEvents` payload in the documented protocol shape
+    /// (developers.stellar.org getEvents): every per-event and
+    /// response-level field present. Committed as a fixture so the decode
+    /// surface is pinned without any network access in tests.
+    const GETEVENTS_FIXTURE: &str = include_str!("../tests/fixtures/getevents-response.json");
+
+    #[test]
+    fn test_get_events_full_field_payload_decodes_every_field() {
+        let response: GetEventsResponse = serde_json::from_str(GETEVENTS_FIXTURE).unwrap();
+
+        // Response-level fields are all reachable.
+        assert_eq!(response.latest_ledger, Some(2500));
+        assert_eq!(response.oldest_ledger, Some(1000));
+        assert_eq!(
+            response.latest_ledger_close_time.as_deref(),
+            Some("1767225605")
+        );
+        assert_eq!(
+            response.oldest_ledger_close_time.as_deref(),
+            Some("1767218105")
+        );
+        assert_eq!(response.cursor.as_deref(), Some("2000-1"));
+
+        // Per-event fields survive the mapping onto the public type.
+        assert_eq!(response.events.len(), 1);
+        let event = ContractEvent::from(response.events.into_iter().next().unwrap());
+        assert_eq!(
+            event.contract_id,
+            "CCVVW7N4R3KNY72QJQKQY3T753C2H34E6XJIVJQOQSQE3C3M3U72QJQK"
+        );
+        assert_eq!(event.ledger, Some(2000));
+        assert_eq!(event.topics, vec!["AAAAAwAAACo=", "AAAAAwAAAAc="]);
+        assert_eq!(event.value.as_deref(), Some("AAAAAwAAACo="));
+        assert_eq!(event.event_type.as_deref(), Some("contract"));
+        assert_eq!(event.id.as_deref(), Some("0000000008589934592-0000000001"));
+        assert_eq!(
+            event.tx_hash.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            event.ledger_closed_at.as_deref(),
+            Some("2026-01-01T00:00:05Z")
+        );
+        assert_eq!(event.transaction_index, Some(3));
+        assert_eq!(event.operation_index, Some(1));
+        assert_eq!(event.in_successful_contract_call, Some(true));
+
+        // The JSON `sdkt events --format json` renders reports the new
+        // fields alongside the original four, under their existing names.
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            json["contract_id"],
+            "CCVVW7N4R3KNY72QJQKQY3T753C2H34E6XJIVJQOQSQE3C3M3U72QJQK"
+        );
+        assert_eq!(json["ledger"], 2000);
+        assert_eq!(json["type"], "contract");
+        assert_eq!(json["id"], "0000000008589934592-0000000001");
+        assert_eq!(
+            json["tx_hash"],
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(json["ledger_closed_at"], "2026-01-01T00:00:05Z");
+        assert_eq!(json["transaction_index"], 3);
+        assert_eq!(json["operation_index"], 1);
+        assert_eq!(json["in_successful_contract_call"], true);
+    }
+
+    #[test]
+    fn test_get_events_minimal_payload_decodes_with_absent_fields_none() {
+        // A node that returns only the original four per-event fields (and
+        // no response-level metadata) still decodes; absent fields are None.
+        let response: GetEventsResponse = serde_json::from_str(
+            r#"{"events":[{"ledger":100,"contractId":"C","topic":[],"value":"AAAA"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(response.latest_ledger, None);
+        assert_eq!(response.oldest_ledger, None);
+        assert_eq!(response.latest_ledger_close_time, None);
+        assert_eq!(response.oldest_ledger_close_time, None);
+        assert_eq!(response.cursor, None);
+
+        let event = ContractEvent::from(response.events.into_iter().next().unwrap());
+        assert_eq!(event.event_type, None);
+        assert_eq!(event.id, None);
+        assert_eq!(event.tx_hash, None);
+        assert_eq!(event.ledger_closed_at, None);
+        assert_eq!(event.transaction_index, None);
+        assert_eq!(event.operation_index, None);
+        assert_eq!(event.in_successful_contract_call, None);
+
+        // Absent fields are omitted from the rendered JSON, so output for a
+        // minimal node is byte-identical to the pre-existing shape.
+        let json = serde_json::to_value(&event).unwrap();
+        let keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys.len(), 4);
+        assert!(json.get("contract_id").is_some());
+        assert!(json.get("ledger").is_some());
+        assert!(json.get("topics").is_some());
+        assert!(json.get("value").is_some());
+    }
+
+    #[test]
+    fn test_get_events_unknown_future_fields_do_not_fail_decode() {
+        let response: GetEventsResponse = serde_json::from_str(
+            r#"{"events":[{"ledger":100,"contractId":"C","topic":[],"value":"AAAA","futureField":{"nested":true}}],"futureResponseField":42}"#,
+        )
+        .unwrap();
+        assert_eq!(response.events.len(), 1);
     }
 
     #[test]

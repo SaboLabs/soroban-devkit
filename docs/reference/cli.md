@@ -354,6 +354,18 @@ sdkt events <contract-id> --start-ledger 1000 --end-ledger 2000
 Pagination is strictly additive: no change to event decoding, topic
 filtering, or ABI-aware value formatting.
 
+Each event in `--format json` output carries the fields the RPC returned
+for it: `contract_id`, `ledger`, `topics`, and `value` are always present;
+`type`, `id`, `tx_hash`, `ledger_closed_at`, `transaction_index`,
+`operation_index`, and `in_successful_contract_call` are included when the
+node reports them (older nodes that omit them produce the original
+four-field shape). `id` and `tx_hash` are the stable keys for correlating
+an event back to its transaction, and `ledger_closed_at` is the timestamp
+the RPC supplies for the emitting ledger. The response-level
+`latestLedger`, `oldestLedger`, `latestLedgerCloseTime`,
+`oldestLedgerCloseTime`, and `cursor` are decoded and exposed to library
+callers alongside the events.
+
 ### Account transactions (`sdkt account transactions`)
 
 `sdkt account transactions <ADDRESS>` lists what an account has done
