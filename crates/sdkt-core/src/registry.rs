@@ -841,6 +841,81 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
         evidence: Evidence::VerifiedLocal,
         ..Capability::BASE
     },
+    // ---- Fuzzing / XDR utilities --------------------------------------------
+    Capability {
+        id: "fuzz.campaign",
+        command: &["fuzz", "campaign"],
+        summary: "Deterministic offline fuzz campaign against a contract WASM in an in-memory host; JSON campaign evidence with findings.",
+        required_args: &["[WASM]"],
+        optional_args: &[
+            "--config", "--seed", "--cases", "--function", "--artifact-dir",
+            "--auth", "--expect-success", "--expect-error", "--sequence-length",
+            "--sequence-every", "--resource-limit-is-finding", "--budget-capped",
+            "--replay", "--dry-run", "--format",
+        ],
+        formats: PRETTY_JSON,
+        exit: ExitSemantics::VERDICT_GATED,
+        safety: Safety::LocalWrite,
+        evidence: Evidence::VerifiedLocal,
+        notes: Some(
+            "The WASM positional is required unless --config supplies campaign.wasm. Writes finding artifacts plus campaign-evidence.json to --artifact-dir (default ./sdkt-fuzz-artifacts); --dry-run only prints the case plan and writes nothing. Exit 1 means findings were produced (valid report); usage/input errors exit 2. Also accepts --format jsonl (one JSON object per line), which OutputFormats cannot represent.",
+        ),
+        ..Capability::BASE
+    },
+    Capability {
+        id: "fuzz.replay",
+        command: &["fuzz", "replay"],
+        summary: "Replay a recorded finding artifact against its WASM and verify the finding reproduces.",
+        required_args: &["<ARTIFACT>", "--wasm <WASM>"],
+        optional_args: &["--format"],
+        formats: PRETTY_JSON,
+        exit: ExitSemantics::VERDICT_GATED,
+        evidence: Evidence::VerifiedLocal,
+        notes: Some(
+            "Exit 0 when the finding reproduces, 1 when it does not (valid report either way), 2 on usage/input error including a WASM hash mismatch. Also accepts --format jsonl, which OutputFormats cannot represent.",
+        ),
+        ..Capability::BASE
+    },
+    Capability {
+        id: "fuzz.compare",
+        command: &["fuzz", "compare"],
+        summary: "Compare two campaign evidence files: new, fixed, and persisting findings.",
+        required_args: &["--baseline <FILE>", "--new <FILE>"],
+        optional_args: &["--format"],
+        formats: PRETTY_JSON,
+        exit: ExitSemantics::VERDICT_GATED,
+        evidence: Evidence::VerifiedLocal,
+        notes: Some("Exit 1 when new findings exist (valid report); a WASM-hash mismatch between the two evidence files exits 2."),
+        ..Capability::BASE
+    },
+    Capability {
+        id: "decode",
+        command: &["decode"],
+        summary: "Decode base64 XDR to a human/JSON rendering, optionally ABI-aware.",
+        required_args: &["[XDR]"],
+        optional_args: &[
+            "--type", "--format", "--file", "--abi", "--abi-contract",
+            "--network-profile", "--rpc-url", "--network-passphrase",
+        ],
+        formats: PRETTY_JSON,
+        network: NetworkRequirement::Both,
+        evidence: Evidence::VerifiedLocal,
+        notes: Some(
+            "The XDR positional is required unless --file supplies the payload. Fully offline by default and with --abi <WASM>; only --abi-contract fetches the ABI from a deployed contract over RPC, which is what the network flags configure.",
+        ),
+        ..Capability::BASE
+    },
+    Capability {
+        id: "encode",
+        command: &["encode"],
+        summary: "Encode typed TYPE:VALUE values to a single base64 XDR ScVal string.",
+        required_args: &["<TYPE:VALUE>..."],
+        evidence: Evidence::VerifiedLocal,
+        notes: Some(
+            "No --format flag; stdout is the base64 XDR string alone. A json:<JSON> value encodes one composite value and is an input type, not an output format.",
+        ),
+        ..Capability::BASE
+    },
     // ---- Mutating capabilities: never agent-executable without confirmation ---
     Capability {
         id: "deploy",
@@ -961,7 +1036,7 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
 
 /// Number of described capabilities; kept as a const so the array length is
 /// checked by the compiler against every entry.
-const CAP_COUNT: usize = 54;
+const CAP_COUNT: usize = 59;
 
 #[cfg(test)]
 mod tests {
@@ -1120,8 +1195,12 @@ mod tests {
             "identity.fund",
             "identity.generate",
             "identity.list",
+            "fuzz.campaign",
+            "fuzz.replay",
+            "fuzz.compare",
+            "decode",
         ];
-        const NO_JSON: &[&str] = &["generate.client", "package.publish"];
+        const NO_JSON: &[&str] = &["generate.client", "package.publish", "encode"];
         for id in JSON {
             let c = find(id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(
@@ -1153,6 +1232,9 @@ mod tests {
             "deployment.verify",
             "network.diagnose",
             "network.check",
+            "fuzz.campaign",
+            "fuzz.replay",
+            "fuzz.compare",
         ] {
             let c = find(id).expect("pinned verdict command");
             assert!(
