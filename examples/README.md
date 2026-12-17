@@ -22,6 +22,18 @@ smoke test (which runs `sdkt audit` against the source file directly).
 A single valid base64-encoded `ScVal` (`{"bool": false}`) used to demonstrate
 `sdkt decode --type ScVal` without needing a network.
 
+## `generated-client-usage/`
+
+A standalone, runnable crate demonstrating the full
+generate → include → build-args → invoke loop for a client produced by
+`sdkt generate client`: the checked-in `client.rs` is generated from the
+`us_old.wasm` fixture, typed `TransferCall`/`MintCall` structs build the
+exact `TYPE:VALUE` arguments, and the example prints the resulting
+`sdkt call` commands. It needs no network and is deliberately not a
+workspace member; see `generated-client-usage/README.md` for the
+walkthrough, the regeneration command, and how to verify the checked-in
+client stays byte-identical to a fresh generation.
+
 ## Running the smoke test
 
 ```bash
