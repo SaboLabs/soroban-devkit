@@ -10892,9 +10892,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 && std::path::Path::new(&paths[0]).is_file();
             let multi_file = !single_file;
 
-            let multi_file_plugin_paths: Vec<(std::path::PathBuf, String)> = {
+            // Plugin selection also records every plugin skipped before the
+            // load loop (ABI mismatch in store metadata, missing artifact,
+            // unsupported format, missing build feature) so the audit report
+            // can list all skipped plugins with their reasons, not only the
+            // ones that reached the loader (issue #385).
+            type PluginSelection = (Vec<(std::path::PathBuf, String)>, Vec<(String, String)>);
+            let (multi_file_plugin_paths, pre_load_skipped_plugins): PluginSelection = {
                 #[allow(unused_mut)]
-                let mut paths_out = Vec::new();
+                let mut paths_out: Vec<(std::path::PathBuf, String)> = Vec::new();
+                let mut skipped_out: Vec<(String, String)> = Vec::new();
                 if rules.is_empty() {
                     if !no_plugins {
                         let installed = sdkt_audit::plugin_store::list();
@@ -10904,6 +10911,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Warning: skipping plugin '{}': ABI mismatch (plugin v{}.x, host v{}.x)",
                                     meta.id, meta.abi_major, sdkt_audit::plugin_abi::SDKT_AUDIT_ABI_MAJOR
                                 );
+                                skipped_out.push((
+                                    meta.id.clone(),
+                                    format!(
+                                        "ABI mismatch (plugin v{}.x, host v{}.x)",
+                                        meta.abi_major,
+                                        sdkt_audit::plugin_abi::SDKT_AUDIT_ABI_MAJOR
+                                    ),
+                                ));
                                 continue;
                             }
 
@@ -10913,6 +10928,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Warning: skipping plugin '{}': artifact not found",
                                     meta.id
                                 );
+                                skipped_out
+                                    .push((meta.id.clone(), "artifact not found".to_string()));
                                 continue;
                             };
 
@@ -10934,6 +10951,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                             "Warning: skipping native plugin '{}': build compiled without `plugins` feature",
                                             meta.id
                                         );
+                                        skipped_out.push((
+                                            meta.id.clone(),
+                                            "build compiled without `plugins` feature".to_string(),
+                                        ));
                                     }
                                 }
                                 "wasm" => {
@@ -10947,6 +10968,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                             "Warning: skipping WASM plugin '{}': build compiled without `wasm-plugins` feature",
                                             meta.id
                                         );
+                                        skipped_out.push((
+                                            meta.id.clone(),
+                                            "build compiled without `wasm-plugins` feature"
+                                                .to_string(),
+                                        ));
                                     }
                                 }
                                 _ => {
@@ -10954,6 +10980,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         "Warning: skipping plugin '{}': unsupported artifact format",
                                         meta.id
                                     );
+                                    skipped_out.push((
+                                        meta.id.clone(),
+                                        "unsupported artifact format".to_string(),
+                                    ));
                                 }
                             }
                         }
@@ -10968,6 +10998,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     meta.abi_major,
                                     sdkt_audit::plugin_abi::SDKT_AUDIT_ABI_MAJOR
                                 );
+                                skipped_out.push((
+                                    meta.id.clone(),
+                                    format!(
+                                        "ABI mismatch (plugin v{}.x, host v{}.x)",
+                                        meta.abi_major,
+                                        sdkt_audit::plugin_abi::SDKT_AUDIT_ABI_MAJOR
+                                    ),
+                                ));
                                 continue;
                             }
                         }
@@ -10981,6 +11019,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Warning: skipping rules '{}': a directory is not a loadable plugin artifact; pass a .so, .dylib, .dll, or .wasm artifact, or an installed plugin ID",
                                 path_r.display()
                             );
+                            skipped_out.push((
+                                path_r.display().to_string(),
+                                "a directory is not a loadable plugin artifact".to_string(),
+                            ));
                             continue;
                         }
 
@@ -11044,11 +11086,34 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Warning: skipping plugin '{}': unsupported artifact format",
                                     r
                                 );
+                                skipped_out
+                                    .push((r.clone(), "unsupported artifact format".to_string()));
                             }
                         }
                     }
                 }
-                paths_out
+                // The same artifact selected twice (repeated `--rules`, or an
+                // installed plugin id plus its artifact path) must load once:
+                // a second load would double-count it in the report even
+                // though the registry deduplicates its rule. Canonicalize so
+                // relative/absolute spellings of one file also collapse.
+                let mut seen_artifacts: Vec<(std::path::PathBuf, String)> = Vec::new();
+                paths_out.retain(|(path, id)| {
+                    let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    if let Some((_, first_id)) =
+                        seen_artifacts.iter().find(|(seen, _)| *seen == key)
+                    {
+                        eprintln!(
+                            "Warning: skipping duplicate plugin '{}': same artifact as '{}', which is already selected; the audit loads it once",
+                            id, first_id
+                        );
+                        false
+                    } else {
+                        seen_artifacts.push((key, id.clone()));
+                        true
+                    }
+                });
+                (paths_out, skipped_out)
             };
 
             let disabled_refs: Vec<&str> = disable.iter().map(String::as_str).collect();
@@ -11073,8 +11138,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             // Plugins that fail to load are skipped with a warning instead of
             // aborting the audit (issue #385). Recorded once per plugin id
             // with the load error so the report can name every skipped plugin.
+            // Seeded with the plugins already skipped during selection
+            // (store-metadata ABI mismatch, unsupported format, ...), which
+            // never reach the load loop below.
             #[allow(unused_mut)]
             let mut skipped_plugins: Vec<(String, String)> = Vec::new();
+            for (id, reason) in pre_load_skipped_plugins {
+                if !skipped_plugins.iter().any(|(seen, _)| *seen == id) {
+                    skipped_plugins.push((id, reason));
+                }
+            }
+            // Distinct plugins that loaded at least once, for the JSON and
+            // baseline reports (the pretty per-file header uses
+            // `loaded_plugins_per_file` instead).
+            #[allow(unused_mut)]
+            let mut loaded_plugin_ids: Vec<String> = Vec::new();
 
             for source_path in &source_paths {
                 // Plugins that load for this file. The increments live
@@ -11131,16 +11209,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 match result {
                                     Ok(()) => {
                                         file_loaded_plugins += 1;
+                                        if !loaded_plugin_ids.contains(plugin_id) {
+                                            loaded_plugin_ids.push(plugin_id.clone());
+                                        }
                                     }
                                     Err(e) => {
                                         if matches!(
                                             e,
                                             sdkt_audit::PluginLoadError::AbiMismatch { .. }
                                         ) {
-                                            eprintln!(
-                                                "Warning: skipping native plugin '{}': {}",
-                                                plugin_id, e
-                                            );
+                                            // Warn-and-continue exactly as
+                                            // before; the skip is now also
+                                            // counted in the report.
+                                            if !skipped_plugins
+                                                .iter()
+                                                .any(|(id, _)| id == plugin_id)
+                                            {
+                                                eprintln!(
+                                                    "Warning: skipping native plugin '{}': {}",
+                                                    plugin_id, e
+                                                );
+                                                skipped_plugins
+                                                    .push((plugin_id.clone(), e.to_string()));
+                                            }
                                             continue;
                                         }
                                         if !skipped_plugins.iter().any(|(id, _)| id == plugin_id) {
@@ -11179,16 +11270,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 match result {
                                     Ok(()) => {
                                         file_loaded_plugins += 1;
+                                        if !loaded_plugin_ids.contains(plugin_id) {
+                                            loaded_plugin_ids.push(plugin_id.clone());
+                                        }
                                     }
                                     Err(e) => {
                                         if matches!(
                                             e,
                                             sdkt_audit::WasmPluginLoadError::AbiMismatch { .. }
                                         ) {
-                                            eprintln!(
-                                                "Warning: skipping WASM plugin '{}': {}",
-                                                plugin_id, e
-                                            );
+                                            // Warn-and-continue exactly as
+                                            // before; the skip is now also
+                                            // counted in the report.
+                                            if !skipped_plugins
+                                                .iter()
+                                                .any(|(id, _)| id == plugin_id)
+                                            {
+                                                eprintln!(
+                                                    "Warning: skipping WASM plugin '{}': {}",
+                                                    plugin_id, e
+                                                );
+                                                skipped_plugins
+                                                    .push((plugin_id.clone(), e.to_string()));
+                                            }
                                             continue;
                                         }
                                         if !skipped_plugins.iter().any(|(id, _)| id == plugin_id) {
@@ -11214,10 +11318,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         _ => {
-                            eprintln!(
-                                "Warning: skipping plugin '{}': unsupported artifact format",
-                                plugin_id
-                            );
+                            if !skipped_plugins.iter().any(|(id, _)| id == plugin_id) {
+                                eprintln!(
+                                    "Warning: skipping plugin '{}': unsupported artifact format",
+                                    plugin_id
+                                );
+                                skipped_plugins.push((
+                                    plugin_id.clone(),
+                                    "unsupported artifact format".to_string(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -11423,11 +11533,35 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
+            // Machine-readable counterpart of the pretty `Rules loaded` /
+            // `Plugins skipped` lines (issue #385): JSON consumers must be
+            // able to tell that a plugin was skipped instead of reading a
+            // clean-looking report. Omitted entirely when no plugin was
+            // loaded or skipped, so zero-plugin JSON is unchanged.
+            let plugins_json: Option<serde_json::Value> =
+                if loaded_plugin_ids.is_empty() && skipped_plugins.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::json!({
+                        "loaded": loaded_plugin_ids.len(),
+                        "skipped": skipped_plugins
+                            .iter()
+                            .map(|(id, error)| serde_json::json!({
+                                "id": id,
+                                "error": error,
+                            }))
+                            .collect::<Vec<_>>(),
+                    }))
+                };
+
             if fmt == OutputFormat::Json {
                 if let Some(ref cmp) = baseline_comparison {
                     let mut out = serde_json::to_value(cmp)?;
                     out["findings"] = serde_json::to_value(&aggregate.findings)?;
                     out["spec_correlated"] = serde_json::Value::Bool(audit_spec.is_some());
+                    if let Some(plugins) = &plugins_json {
+                        out["plugins"] = plugins.clone();
+                    }
                     if multi_file {
                         let files: Vec<serde_json::Value> = per_file
                             .iter()
@@ -11447,6 +11581,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         files: Vec<serde_json::Value>,
                         summary: sdkt_audit::AuditSummary,
                         spec_correlated: bool,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        plugins: Option<serde_json::Value>,
                     }
 
                     let files = per_file
@@ -11465,14 +11601,41 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             files,
                             summary: aggregate.summary.clone(),
                             spec_correlated: audit_spec.is_some(),
+                            plugins: plugins_json.clone(),
                         })?
                     );
                 } else {
                     let mut report = serde_json::to_value(&aggregate)?;
                     report["spec_correlated"] = serde_json::Value::Bool(audit_spec.is_some());
+                    if let Some(plugins) = &plugins_json {
+                        report["plugins"] = plugins.clone();
+                    }
                     println!("{}", serde_json::to_string(&report)?);
                 }
             } else if let Some(ref cmp) = baseline_comparison {
+                if !loaded_plugin_ids.is_empty() || !skipped_plugins.is_empty() {
+                    println!(
+                        "Rules loaded: {} built-in, {} plugin{}",
+                        builtin_rule_count,
+                        loaded_plugin_ids.len(),
+                        if loaded_plugin_ids.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    );
+                }
+                if !skipped_plugins.is_empty() {
+                    println!(
+                        "Plugins skipped: {} ({})",
+                        skipped_plugins.len(),
+                        skipped_plugins
+                            .iter()
+                            .map(|(id, err)| format!("{}: {}", id, err))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    );
+                }
                 println!("Baseline: {} known findings", cmp.baseline_total);
                 println!("New findings: {}", cmp.new_findings.len());
                 for f in &cmp.new_findings {
