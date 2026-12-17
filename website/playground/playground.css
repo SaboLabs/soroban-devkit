@@ -479,6 +479,20 @@ code, kbd, pre { font-family: var(--mono); }
 }
 .copy-btn:hover { color: var(--fg); border-color: #3f3f46; }
 
+/* Report export actions (issue #514), shown above the results sections. */
+.export-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
+.export-btn {
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  padding: 0.3rem 0.7rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.export-btn:hover, .export-btn:focus-visible { color: var(--fg); border-color: #3f3f46; }
+
 /* ---------- error ---------- */
 .error-box {
   border: 1px solid rgba(248, 113, 113, 0.35);

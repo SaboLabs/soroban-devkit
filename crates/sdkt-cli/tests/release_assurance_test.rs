@@ -180,6 +180,64 @@ fn audit_warning_finding_reviews_security_not_pass() {
     .stdout(contains("RELEASE STATUS  REVIEW"));
 }
 
+#[test]
+fn audit_findings_carry_their_source_file_in_json() {
+    // Regression (#501): release-evidence JSON must attribute every rule
+    // finding to the audited file it came from, mirroring `sdkt audit`
+    // directory mode. Two files with distinct findings prove the stamp is
+    // per-file, not a single shared path.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let critical = dir.path().join("critical.rs");
+    let warning = dir.path().join("warning.rs");
+    // AUTH-003 (Critical) in one file, MATH-001 (Warning) in the other.
+    std::fs::write(&critical, "fn initialize() { let _ = 1; }\n").expect("write critical");
+    std::fs::write(
+        &warning,
+        "fn compute(a: i128, b: i128) -> i128 { (a / b) * a }\n",
+    )
+    .expect("write warning");
+
+    let out = release_assurance(&[
+        "--wasm",
+        &fixture("us_new.wasm"),
+        "--audit",
+        dir.path().to_str().unwrap(),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .failure()
+    .get_output()
+    .stdout
+    .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    assert_eq!(v["security"]["status"], "FAIL");
+    let findings = v["security"]["audit"]["findings"]
+        .as_array()
+        .expect("security findings array");
+    assert!(!findings.is_empty(), "expected rule findings");
+    for finding in findings {
+        let file = finding["file"]
+            .as_str()
+            .unwrap_or_else(|| panic!("finding must carry file: {finding}"));
+        assert!(
+            file.ends_with("critical.rs") || file.ends_with("warning.rs"),
+            "unexpected file attribution: {file}"
+        );
+    }
+    let file_of = |rule: &str| {
+        findings
+            .iter()
+            .find(|f| f["rule_id"] == rule)
+            .unwrap_or_else(|| panic!("missing {rule} in {findings:?}"))["file"]
+            .as_str()
+            .expect("file string")
+            .to_string()
+    };
+    assert!(file_of("AUTH-003").ends_with("critical.rs"));
+    assert!(file_of("MATH-001").ends_with("warning.rs"));
+}
+
 // ---- D. JSON serialization carries real structured results ----
 
 #[test]
