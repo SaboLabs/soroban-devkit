@@ -584,3 +584,110 @@ fn audit_entry_and_help_agree_bidirectionally_on_flags_and_formats() {
     assert!(audit.formats.pretty && audit.formats.json && audit.formats.sarif);
     assert!(list_rules.formats.pretty && list_rules.formats.json && !list_rules.formats.sarif);
 }
+
+/// Subcommand names listed in a clap `--help` "Commands:" section, in order.
+/// The synthetic `help` subcommand is dropped: it is clap plumbing, not a
+/// capability. Parsing the real binary's help (rather than a hardcoded list)
+/// is what makes the reverse check below a tripwire: a new subcommand shows
+/// up here the moment it is added to the CLI enum.
+fn subcommands_listed(help: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut in_commands = false;
+    for line in help.lines() {
+        if line.trim() == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if in_commands {
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(name) = line.split_whitespace().next() {
+                if name != "help" {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Reverse-direction parity (#561): every CLI subcommand in the families this
+/// issue covers — the whole `fuzz` family plus top-level `decode`/`encode` —
+/// must have a registry entry. The forward checks above only prove registered
+/// capabilities exist; without this direction an unregistered command passes
+/// CI silently, which is how `fuzz campaign`/`replay` and `decode`/`encode`
+/// stayed invisible to registry consumers. Adding a new `fuzz` subcommand
+/// without a registry entry fails this test, because the name is read from
+/// `sdkt fuzz --help`, not from a list maintained here.
+///
+/// The one deliberate exclusion is `completions`: it prints shell integration
+/// scripts for a human's shell setup, not an agent-plannable capability, so
+/// it stays unregistered by design. It is asserted as an exclusion (present
+/// in the CLI, absent from the registry) rather than silently skipped, so
+/// registering it later is a conscious change to this test.
+#[test]
+fn fuzz_family_and_top_level_decode_encode_are_all_registered() {
+    let registered: std::collections::HashSet<Vec<&str>> =
+        capabilities().iter().map(|c| c.command.to_vec()).collect();
+
+    // Fuzz family: every subcommand the binary lists must be registered.
+    let fuzz_help = help_for(&["fuzz"]).expect("sdkt fuzz --help succeeds");
+    let fuzz_subcommands = subcommands_listed(&fuzz_help);
+    assert!(
+        !fuzz_subcommands.is_empty(),
+        "no subcommands parsed from `sdkt fuzz --help`:\n{fuzz_help}"
+    );
+    for sub in &fuzz_subcommands {
+        assert!(
+            registered.contains(&vec!["fuzz", sub]),
+            "`sdkt fuzz {sub}` exists in the CLI but has no registry entry; \
+             register it in sdkt_core::registry (see \"Adding a capability\")"
+        );
+    }
+
+    // Top level: decode/encode must exist in the CLI and be registered;
+    // completions must exist in the CLI and stay unregistered (see above).
+    let top_help = help_for(&[]).expect("sdkt --help succeeds");
+    let top_subcommands = subcommands_listed(&top_help);
+    for name in ["decode", "encode"] {
+        assert!(
+            top_subcommands.contains(&name),
+            "`sdkt {name}` missing from top-level --help:\n{top_help}"
+        );
+        assert!(
+            registered.contains(&vec![name]),
+            "`sdkt {name}` exists in the CLI but has no registry entry"
+        );
+    }
+    assert!(
+        top_subcommands.contains(&"completions"),
+        "`sdkt completions` missing from top-level --help:\n{top_help}"
+    );
+    assert!(
+        !registered.contains(&vec!["completions"]),
+        "completions is shell integration output, not an agent-plannable \
+         capability, and stays unregistered by design (#561); if that \
+         decision changes, update this test deliberately"
+    );
+
+    // The manifest export must carry the newly registered entries, so a
+    // registry consumer actually sees them.
+    let json = sdkt_core::registry::to_json().expect("serialize registry");
+    let v: serde_json::Value = serde_json::from_str(&json).expect("valid JSON manifest");
+    let ids: Vec<&str> = v["capabilities"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    for id in [
+        "fuzz.campaign",
+        "fuzz.replay",
+        "fuzz.compare",
+        "decode",
+        "encode",
+    ] {
+        assert!(ids.contains(&id), "manifest is missing {id}: {ids:?}");
+    }
+}
