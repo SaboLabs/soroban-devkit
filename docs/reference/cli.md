@@ -170,6 +170,15 @@ sdkt
 │
 ├── fee
 │   └── estimate              (manual value entry, type-prefixed)
+│                             With `--rpc`, the estimate also reports the
+│                             `getFeeStats` sample size behind it:
+│                             `transactionCount` / `ledgerCount` for both
+│                             `sorobanInclusionFee` and `inclusionFee`
+│                             (pretty: `Sample size (...)` lines; JSON:
+│                             a `sampleSize` object). A distribution
+│                             computed from few transactions is therefore
+│                             visible instead of looking as confident as
+│                             one computed from hundreds.
 │
 ├── wasm
 │   ├── inspect <file.wasm>  Offline inspection of a local WASM file (sections, exports, spec)
@@ -419,6 +428,15 @@ This command is read-only and its source is Soroban RPC `getTransactions`.
 It is not Horizon-backed account history (different API, different
 retention, different ordering).
 
+### Fetching dependencies
+
+`sdkt package fetch` records resolved dependencies in `sdkt.lock`,
+preserving any contract entries and deploy order already in a parseable
+lock. If `sdkt.lock` exists but cannot be parsed, fetch refuses to run:
+it exits 1 with an error naming `sdkt.lock` and leaves the file
+byte-identical, rather than silently replacing it with an empty lock.
+Fix or remove the corrupt lock, then re-run fetch.
+
 ### Synchronizing dependencies
 
 `sdkt package update` closes the package loop: `validate → fetch → update → verify`.
@@ -664,6 +682,9 @@ the descriptor summary (`schema`, `name`, `version`, `format`, `lock_sha256`,
 │   ├── <CONTRACT_ID>
 │   ├── <FUNCTION>
 │   ├── --args <TYPE:VALUE>...    (e.g. u32:100, address:G..., string:hello)
+│   ├── --args-json <JSON>...     (composite args; appended after --args)
+│   ├── --args-file <PATH>...     (JSON array file; see below. Also on
+│   │                            `sdkt invoke`, with the same semantics.)
 │   ├── --abi <wasm>          (ABI-aware result decoding from a local WASM;
 │   │                            without it the raw base64 XDR result is shown)
 │   ├── --abi-contract <id>   (ABI-aware result decoding using the deployed
@@ -674,7 +695,8 @@ the descriptor summary (`schema`, `name`, `version`, `format`, `lock_sha256`,
 │   ├── --batch <FILE>        (read a JSON array of read-only calls from
 │   │                            FILE and run them sequentially; see
 │   │                            "Batch calls" below. Mutually exclusive
-│   │                            with <FUNCTION>, --args, and --args-json.)
+│   │                            with <FUNCTION>, --args, --args-json,
+│   │                            and --args-file.)
 │   └── --network-profile <NAME>
 └── deploy
     ├── --wasm <file>          (upload WASM, then create the contract)
@@ -942,6 +964,31 @@ sdkt token info CAAA... --network testnet --format json
 does not fit a JSON number safely. The command takes a bare contract ID;
 `@alias` resolution is not supported.
 
+## Argument files (`--args-file`)
+
+`sdkt call` and `sdkt invoke` accept a repeatable `--args-file <PATH>`.
+Each file contains a JSON array; every element is one argument:
+
+```json
+["u32:100", "address:G...", [1, 2], {"key": true}, "plain string", 42]
+```
+
+- A string of the form `TYPE:VALUE` with a known type (`u32`, `i32`,
+  `u64`, `i64`, `timepoint`, `duration`, `u128`, `i128`, `bool`,
+  `string`, `symbol`, `bytes`, `address`) is parsed exactly like one
+  `--args` value. To pass a literal string that looks typed, write
+  `"string:u32:100"`.
+- Any other JSON value (number, bool, other strings, arrays, objects,
+  `null`) is parsed exactly like one `--args-json` element.
+
+Ordering is `--args` first, then `--args-json`, then `--args-file`
+contents in flag order; multiple files concatenate in the order given.
+The file is parsed as JSON only — never as shell, with no expansion or
+interpolation. An unreadable file, invalid JSON, a non-array document,
+or an element that parses as neither form fails with a one-line error
+naming the file (and element index) before any transaction is built or
+submitted.
+
 ## Batch calls
 
 `sdkt call <CONTRACT_ID> --batch <FILE>` runs several read-only calls in
@@ -993,7 +1040,7 @@ duplicate keys, and an unknown function name (when `--abi` or
 call is made. The first entry whose simulation fails stops the batch with a
 non-zero exit naming its index and function, and no result object is
 printed. `--batch` is mutually exclusive with the positional `FUNCTION`
-and with `--args` / `--args-json`; it is not available on `sdkt invoke`.
+and with `--args` / `--args-json` / `--args-file`; it is not available on `sdkt invoke`.
 
 ## Shell completions
 

@@ -2212,3 +2212,78 @@ fn package_pack_and_publish_offline() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&src);
 }
+
+#[test]
+fn package_fetch_refuses_corrupt_lock_without_modifying_it() {
+    // #316: a present-but-unparseable sdkt.lock must fail the fetch
+    // (exit 1, error naming the file) and stay byte-identical.
+    let tmp = std::env::temp_dir().join(format!(
+        "sdkt-it-316-fetch-corrupt-lock-{}",
+        unique_suffix()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("libs/ghost")).unwrap();
+    write_manifest(
+        &tmp,
+        "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n\n[dependencies.ghost]\npath = \"libs/ghost\"\n",
+    );
+    std::fs::write(tmp.join("sdkt.lock"), "CORRUPT {{\n").unwrap();
+    let before = std::fs::read(tmp.join("sdkt.lock")).unwrap();
+
+    let out = Command::cargo_bin("sdkt")
+        .expect("sdkt binary built")
+        .current_dir(&tmp)
+        .args(["package", "fetch"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "corrupt lock must exit 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("sdkt.lock"),
+        "error must name sdkt.lock: {stderr}"
+    );
+    let after = std::fs::read(tmp.join("sdkt.lock")).unwrap();
+    assert_eq!(before, after, "corrupt lock must be left byte-identical");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn package_fetch_preserves_contracts_in_valid_lock() {
+    // #316: a parseable lock keeps contracts/deploy_order across a fetch
+    // while its dependencies are updated.
+    let tmp =
+        std::env::temp_dir().join(format!("sdkt-it-316-fetch-valid-lock-{}", unique_suffix()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("libs/ghost")).unwrap();
+    write_manifest(
+        &tmp,
+        "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n\n[dependencies.ghost]\npath = \"libs/ghost\"\n",
+    );
+    std::fs::write(
+        tmp.join("sdkt.lock"),
+        "version = 1\ndeploy_order = [\"token\"]\n\n[[contracts]]\nalias = \"token\"\npath = \"contracts/token\"\nartifact = \"target/token.wasm\"\nsha256 = \"abc123\"\norder = 0\n",
+    )
+    .unwrap();
+
+    Command::cargo_bin("sdkt")
+        .expect("sdkt binary built")
+        .current_dir(&tmp)
+        .args(["package", "fetch"])
+        .assert()
+        .success();
+
+    let lock = std::fs::read_to_string(tmp.join("sdkt.lock")).unwrap();
+    assert!(lock.contains("alias = \"token\""), "contract kept: {lock}");
+    assert!(lock.contains("sha256 = \"abc123\""), "hash kept: {lock}");
+    assert!(
+        lock.contains("deploy_order = [\"token\"]"),
+        "deploy order kept: {lock}"
+    );
+    assert!(
+        lock.contains("name = \"ghost\""),
+        "dependency recorded: {lock}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

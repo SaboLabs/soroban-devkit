@@ -6,9 +6,9 @@ use sdkt_core::{ContractConfig, DevKitConfig, OutputFormat};
 use sdkt_rpc::inspect::StorageSummary;
 use sdkt_rpc::wasm::get_wasm_bytecode;
 use sdkt_rpc::{
-    estimate_dynamic_fee, extend_footprint, first_topic_filter, get_account_transactions,
-    get_contract_events_page, get_contract_events_paginated, get_next_sequence,
-    get_ttl_info_for_keys, get_wasm_metadata, inspect_account, inspect_contract,
+    estimate_dynamic_fee_with_stats, extend_footprint, first_topic_filter,
+    get_account_transactions, get_contract_events_page, get_contract_events_paginated,
+    get_next_sequence, get_ttl_info_for_keys, get_wasm_metadata, inspect_account, inspect_contract,
     inspect_transaction, read_contract_state, restore_footprint, simulate_transaction,
     AccountTransactionsOptions, GetEventsPagination, PaginationOptions, SorobanRpcClient,
     StorageKeyInfo, TtlInfoSummary,
@@ -650,6 +650,16 @@ enum Commands {
         /// Composite arguments as a JSON array; appended after --args values.
         #[arg(long, value_name = "JSON")]
         args_json: Vec<String>,
+        /// Read call arguments from a JSON file (repeatable). The file must
+        /// contain a JSON array; each element is one argument: a string of
+        /// the form TYPE:VALUE (e.g. "u32:100") is parsed like one --args
+        /// value, and any other JSON value (number, bool, string, array,
+        /// object, null) is parsed like one --args-json element. File
+        /// arguments are appended after --args and --args-json, in flag
+        /// order (multiple files concatenate). An unreadable file, invalid
+        /// JSON, or a bad element fails before anything is submitted.
+        #[arg(long = "args-file", value_name = "PATH")]
+        args_file: Vec<String>,
         /// Read a JSON array of read-only calls from FILE and execute them
         /// sequentially through the single-call simulation path, printing one
         /// JSON object keyed by function name (or each entry's `key`). Each
@@ -663,7 +673,8 @@ enum Commands {
             value_name = "FILE",
             conflicts_with = "function",
             conflicts_with = "args",
-            conflicts_with = "args_json"
+            conflicts_with = "args_json",
+            conflicts_with = "args_file"
         )]
         batch: Option<String>,
         /// Output format (pretty or json). Defaults to json in batch mode.
@@ -694,6 +705,16 @@ enum Commands {
         /// Composite arguments as a JSON array; appended after --args values.
         #[arg(long, value_name = "JSON")]
         args_json: Vec<String>,
+        /// Read call arguments from a JSON file (repeatable). The file must
+        /// contain a JSON array; each element is one argument: a string of
+        /// the form TYPE:VALUE (e.g. "u32:100") is parsed like one --args
+        /// value, and any other JSON value (number, bool, string, array,
+        /// object, null) is parsed like one --args-json element. File
+        /// arguments are appended after --args and --args-json, in flag
+        /// order (multiple files concatenate). An unreadable file, invalid
+        /// JSON, or a bad element fails before anything is submitted.
+        #[arg(long = "args-file", value_name = "PATH")]
+        args_file: Vec<String>,
         /// Identity name whose account signs and pays for the invocation
         #[arg(short = 'I', long, default_value = "default")]
         identity: String,
@@ -4786,6 +4807,78 @@ fn parse_typed_args(args: &[String], strict: bool) -> Result<Vec<String>, String
             parsed.push(a.clone());
         }
     }
+    Ok(parsed)
+}
+
+/// Typed-argument type names accepted by [`parse_typed_args`] in strict
+/// mode. A string element in an `--args-file` array whose prefix before
+/// the first `:` is one of these is parsed as a `--args` TYPE:VALUE
+/// element; any other JSON value is parsed as one `--args-json` element.
+const TYPED_ARG_TYPES: &[&str] = &[
+    "u32",
+    "i32",
+    "u64",
+    "i64",
+    "timepoint",
+    "duration",
+    "u128",
+    "i128",
+    "bool",
+    "string",
+    "symbol",
+    "bytes",
+    "address",
+];
+
+/// Load `--args-file` arguments (#509), shared by `sdkt call` and
+/// `sdkt invoke`. Each file contains a JSON array; elements are encoded
+/// in file order and files concatenate in flag order. The file is parsed
+/// as JSON only — never as shell, with no expansion or interpolation.
+/// Any failure is a one-line error naming the file, raised before any
+/// transaction is built or submitted.
+fn load_args_files(paths: &[String]) -> Result<Vec<String>, String> {
+    let mut parsed = Vec::new();
+    for path in paths {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("--args-file {path}: cannot read file: {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&content)
+            .map_err(|e| format!("--args-file {path}: invalid JSON: {e}"))?;
+        let elements = value
+            .as_array()
+            .ok_or_else(|| format!("--args-file {path}: expected a JSON array of arguments"))?;
+        for (index, element) in elements.iter().enumerate() {
+            let encoded = match element {
+                serde_json::Value::String(text)
+                    if text.split_once(':').is_some_and(|(t, _)| {
+                        TYPED_ARG_TYPES.contains(&t.to_lowercase().as_str())
+                    }) =>
+                {
+                    parse_typed_args(std::slice::from_ref(text), true)
+                }
+                other => sdkt_xdr::json_args_to_base64(
+                    &serde_json::Value::Array(vec![other.clone()]).to_string(),
+                )
+                .map_err(|e| e.to_string()),
+            }
+            .map_err(|e| format!("--args-file {path}: element {index}: {e}"))?;
+            parsed.extend(encoded);
+        }
+    }
+    Ok(parsed)
+}
+
+/// Assemble call/invoke arguments in documented order (#509): `--args`,
+/// then `--args-json`, then `--args-file` contents in flag order.
+fn assemble_call_args(
+    args: &[String],
+    args_json: &[String],
+    args_file: &[String],
+) -> Result<Vec<String>, String> {
+    let mut parsed = parse_typed_args(args, true)?;
+    for json in args_json {
+        parsed.extend(sdkt_xdr::json_args_to_base64(json).map_err(|e| e.to_string())?);
+    }
+    parsed.extend(load_args_files(args_file)?);
     Ok(parsed)
 }
 
@@ -10167,14 +10260,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     multiplier_override: None,
                 };
 
+                let mut fee_stats = None;
                 let (stroops, xlm) = if rpc {
                     let client = resolve_rpc_client(
                         net.rpc_url.clone(),
                         net.network_passphrase.clone(),
                         net.network_profile.clone(),
                     );
-                    match estimate_dynamic_fee(&client, fee_config).await {
-                        Ok(result) => result,
+                    match estimate_dynamic_fee_with_stats(&client, fee_config).await {
+                        Ok((stroops, xlm, stats)) => {
+                            fee_stats = Some(stats);
+                            (stroops, xlm)
+                        }
                         Err(e) => {
                             eprintln!("Error fetching RPC fee stats: {}", e);
                             std::process::exit(1);
@@ -10214,7 +10311,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 if fmt == OutputFormat::Json {
-                    println!("{{\"stroops\":{},\"xlm\":\"{}\"}}", stroops, xlm);
+                    match &fee_stats {
+                        Some(stats) => {
+                            let sample = |d: &sdkt_rpc::FeeDistribution| {
+                                serde_json::json!({
+                                    "transactionCount": d.transaction_count,
+                                    "ledgerCount": d.ledger_count,
+                                })
+                            };
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "stroops": stroops,
+                                    "xlm": xlm,
+                                    "sampleSize": {
+                                        "sorobanInclusionFee": sample(&stats.soroban_inclusion_fee),
+                                        "inclusionFee": sample(&stats.inclusion_fee),
+                                    },
+                                })
+                            );
+                        }
+                        None => {
+                            println!("{{\"stroops\":{},\"xlm\":\"{}\"}}", stroops, xlm);
+                        }
+                    }
                 } else {
                     println!("Fee Estimate ({}):", network_kind);
                     if rpc {
@@ -10222,6 +10342,23 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     println!("Stroops: {}", stroops);
                     println!("XLM: {}", xlm);
+                    if let Some(stats) = &fee_stats {
+                        for (name, d) in [
+                            ("sorobanInclusionFee", &stats.soroban_inclusion_fee),
+                            ("inclusionFee", &stats.inclusion_fee),
+                        ] {
+                            if d.transaction_count.is_some() || d.ledger_count.is_some() {
+                                let tx = d.transaction_count.as_deref().unwrap_or("unknown");
+                                let ledgers = d
+                                    .ledger_count
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                println!(
+                                    "Sample size ({name}): {tx} transactions over {ledgers} ledgers"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -12573,6 +12710,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             function,
             args,
             args_json,
+            args_file,
             batch,
             format,
             abi,
@@ -12604,6 +12742,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
+            // Parse arguments up front (single-call mode) so a malformed
+            // --args-file fails before any network I/O (#509).
+            let parsed_args = if batch.is_none() {
+                Some(assemble_call_args(&args, &args_json, &args_file)?)
+            } else {
+                None
+            };
+
             // Resolve network config and any @alias before batch dispatch so
             // both batch and single-call paths resolve aliases before RPC I/O.
             let network_config = resolve_network_config(
@@ -12633,11 +12779,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
             let function = function.expect("FUNCTION is required unless --batch is given");
 
-            // Parse typed args into base64-encoded ScVal (reuse existing parser)
-            let mut parsed_args = parse_typed_args(&args, true)?;
-            for json in &args_json {
-                parsed_args.extend(sdkt_xdr::json_args_to_base64(json).map_err(|e| e.to_string())?);
-            }
+            let parsed_args = parsed_args.expect("parsed above in single-call mode");
 
             // Read-only: use a zero-fake sequence + arbitrary fee + identity placeholder
             // This tx will NOT be signed or submitted — only simulated.
@@ -12761,6 +12903,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             function,
             args,
             args_json,
+            args_file,
             identity,
             format,
             no_wait,
@@ -12782,6 +12925,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     process::exit(2);
                 }
             }
+
+            // Parse arguments first so a malformed --args-file fails
+            // before any transaction is built or submitted (#509).
+            let parsed_args = assemble_call_args(&args, &args_json, &args_file)?;
 
             // 1. Resolve network (mutating operation → mainnet safety guard).
             let network_config = resolve_network_config(
@@ -12822,12 +12969,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 })?;
             let signer = Ed25519Signer::from_seed(&signing_key.to_bytes());
 
-            // 3. Parse typed args (shared parser; strict — typos must not be
-            //    silently treated as pre-encoded ScVal on a state-changing path).
-            let mut parsed_args = parse_typed_args(&args, true)?;
-            for json in &args_json {
-                parsed_args.extend(sdkt_xdr::json_args_to_base64(json).map_err(|e| e.to_string())?);
-            }
+            // 3. Arguments were parsed (strict) before step 1 above.
 
             let params = InvokeTransactionParams {
                 source_account: identity_obj.public_key.clone(),
@@ -13171,6 +13313,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|_| std::path::PathBuf::from(".sdkt-cache"));
                 let fetcher = sdkt_core::fetch::GitFetcher::new(cache);
 
+                // A present-but-unparseable sdkt.lock must never be silently
+                // replaced with an empty one: that would wipe the contract
+                // entries and deploy order it holds (#316). Refuse before
+                // fetching anything, leaving the file byte-identical. This
+                // matches `sdkt lock show`, which already reports the same
+                // file as a parse error (the lock-verify inconsistency was
+                // related, separate work, fixed under #317).
+                let existing_lock = if base.join(sdkt_core::lock::LOCK_FILE_NAME).exists() {
+                    match sdkt_core::lock::read_lock(base) {
+                        Ok(lock) => Some(lock),
+                        Err(e) => {
+                            eprintln!(
+                                "Error: refusing to fetch: existing {} could not be parsed ({e}); \
+                                 fix or remove it first — it has not been modified.",
+                                sdkt_core::lock::LOCK_FILE_NAME
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 if config.dependencies.is_empty() {
                     if fmt != OutputFormat::Json {
                         println!("No dependencies to fetch.");
@@ -13202,7 +13367,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 // one already exists; otherwise we generate a fresh lock.
                 {
                     use sdkt_core::lock::LockFile;
-                    let mut lock = sdkt_core::lock::read_lock(base).unwrap_or_else(|_| LockFile {
+                    // Reuse the lock parsed (and validated) above so its
+                    // contracts/deploy_order survive; only a genuinely
+                    // absent lock starts empty.
+                    let mut lock = existing_lock.unwrap_or_else(|| LockFile {
                         version: sdkt_core::lock::LOCK_VERSION,
                         deploy_order: vec![],
                         contracts: vec![],
