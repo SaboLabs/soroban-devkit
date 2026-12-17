@@ -13337,7 +13337,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 if config.dependencies.is_empty() {
-                    if fmt != OutputFormat::Json {
+                    if fmt == OutputFormat::Json {
+                        // Same shape as the non-empty success path, so a
+                        // successful `--format json` call always prints a
+                        // parseable JSON document (#318).
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "fetched": Vec::<serde_json::Value>::new()
+                            }))
+                            .unwrap()
+                        );
+                    } else {
                         println!("No dependencies to fetch.");
                     }
                     return Ok(());

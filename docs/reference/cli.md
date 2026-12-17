@@ -437,6 +437,20 @@ it exits 1 with an error naming `sdkt.lock` and leaves the file
 byte-identical, rather than silently replacing it with an empty lock.
 Fix or remove the corrupt lock, then re-run fetch.
 
+`sdkt package fetch [--format pretty|json]` fetches every declared
+dependency and records the resolved state in `sdkt.lock`. On a successful
+run with `--format json`, stdout is a JSON object of the shape
+`{"fetched": [{"name", "local_path", "resolved_rev", "already_present"}, ...]}`.
+A project with no `[dependencies]` is a success (exit 0) and prints
+`{"fetched": []}` in JSON mode, so scripts can parse stdout on success;
+pretty mode prints `No dependencies to fetch.` instead. The
+no-dependencies path returns before updating `sdkt.lock`, and on a
+non-empty fetch a failed lock write only prints a warning to stderr — the
+fetch still exits 0, so a successful exit does not by itself prove the
+lock was synchronized. If manifest validation or dependency fetching
+fails, the command exits 1 with the error on stderr and nothing on
+stdout, in JSON mode as well.
+
 ### Synchronizing dependencies
 
 `sdkt package update` closes the package loop: `validate → fetch → update → verify`.
