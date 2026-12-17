@@ -85,13 +85,19 @@ els.get('candidateInput').addEventListener = (_, fn) => handlers.set('candidate'
 els.get('resetBtn').addEventListener = (_, fn) => handlers.set('reset', fn);
 
 const created = [];
+const exampleBtns = [
+  { dataset: { example: 'us_old' }, addEventListener: (_, fn) => handlers.set('btn:us_old', fn) },
+];
 globalThis.document = {
   getElementById: (id) => els.get(id),
   createElement: (tag) => { const el = makeEl(tag); created.push(el); return el; },
   createTextNode: (t) => ({ textContent: t }),
-  querySelectorAll: () => [],
+  querySelectorAll: (sel) => (sel === '.example-btn' ? exampleBtns : []),
   body: makeEl('body'),
 };
+
+const pendingFetches = [];
+globalThis.fetch = () => new Promise((resolve) => pendingFetches.push({ resolve }));
 
 const workers = [];
 class StubWorker {
@@ -275,16 +281,55 @@ await tick();
 assert.equal(clipboardWrites.at(-1), downloadedText,
   'JSON export is unchanged by the upgrade comparison');
 
-// 7) Reset removes all three buttons.
+// 7) Selecting a replacement candidate clears the old verdict immediately,
+//    while the candidate file is still being read.
+let resolveCandidateRead;
+els.get('candidateInput').files = [{
+  name: 'replacement.wasm', size: 3, type: 'application/wasm',
+  arrayBuffer: () => new Promise((resolve) => { resolveCandidateRead = resolve; }),
+}];
+handlers.get('candidate')();
+await tick();
+exportButtons()[2].click();
+await tick();
+assert.ok(!/verdict/i.test(clipboardWrites.at(-1)),
+  'Markdown summary drops the previous verdict as soon as a replacement candidate is selected');
+resolveCandidateRead(new Uint8Array([7, 8, 9]).buffer);
+await tick();
+assert.equal(worker.diffs.length, 2, 'replacement candidate starts a new comparison');
+worker.answerDiff(1, { compatible: true, breaking_changes: [], non_breaking_changes: [] });
+await tick();
+exportButtons()[2].click();
+await tick();
+assert.match(clipboardWrites.at(-1), /Upgrade verdict: compatible/,
+  'Markdown summary carries the new verdict once the comparison lands');
+
+// 8) Loading a base example removes the previous report (and its export
+//    buttons) immediately, before the example fetch resolves.
+handlers.get('btn:us_old')();
+await tick();
+assert.deepEqual(exportButtons(), [],
+  'export buttons are removed as soon as a base example starts loading');
+pendingFetches.at(-1).resolve({
+  ok: true, status: 200,
+  arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+});
+await tick();
+assert.equal(worker.inspects.length, 2, 'example load starts a fresh inspection');
+worker.answer(1, payload);
+await tick();
+assert.equal(exportButtons().length, 3, 'export buttons return after the example inspection');
+
+// 9) Reset removes all three buttons.
 handlers.get('reset')({});
 await tick();
 assert.deepEqual(exportButtons(), [], 'export buttons must be absent after reset');
 assert.equal(els.get('results').classList.contains('hidden'), true, 'reset hides results');
 
-// 8) A failed inspection does not resurrect export buttons.
+// 10) A failed inspection does not resurrect export buttons.
 dropFile('broken.wasm');
 await tick();
-worker.answerError(1, 'not a wasm file');
+worker.answerError(2, 'not a wasm file');
 await tick();
 assert.deepEqual(exportButtons(), [], 'export buttons stay absent after a failed inspection');
 

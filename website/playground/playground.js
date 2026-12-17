@@ -763,6 +763,17 @@
     if (!ex) return;
     // Claim the selection slot now so a later click invalidates this fetch.
     const gen = beginSelection();
+    if (key === 'us_new' && currentFile) {
+      // Candidate example: the previous verdict no longer describes the
+      // candidate being loaded, so it must leave the export immediately.
+      lastVerdict = null;
+    } else {
+      // Base example: the previous report must not stay exportable while
+      // the new base is still loading.
+      clearInspection();
+      results.classList.add('hidden');
+      results.innerHTML = '';
+    }
     setStatus('loading', 'loading example…');
     fetch(ex.asset, { cache: 'force-cache' })
       .then((res) => {
@@ -873,6 +884,9 @@
       return;
     }
     const gen = beginSelection();
+    // Clear the previous verdict now, not in compareFiles: while the new
+    // candidate is still being read, the export must not carry its verdict.
+    lastVerdict = null;
     candidateFile = file;
     candidateName.textContent = file.name;
     file.arrayBuffer().then((buf) => {
