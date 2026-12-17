@@ -191,6 +191,9 @@ combined.
    | macOS (Apple Silicon) | `sdkt-aarch64-apple-darwin.tar.gz` |
    | Windows (x86_64) | `sdkt-x86_64-pc-windows-msvc.zip` |
 
+   The Windows x86_64 ZIP first shipped with **v2.6.0**; **v2.5.0 does not
+   include a Windows release asset**.
+
 2. Extract and run:
 
    **Linux/macOS:**
@@ -204,10 +207,14 @@ combined.
    ```
 
    **Windows:** download `sdkt-x86_64-pc-windows-msvc.zip` from the
-   GitHub Release, then extract and run (PowerShell):
+   GitHub Release (available starting with v2.6.0), then extract and verify
+   the executable checksum before running it (PowerShell):
 
    ```powershell
    Expand-Archive -Path sdkt-x86_64-pc-windows-msvc.zip -DestinationPath .
+   $expected = (Get-Content .\sdkt.sha256 -Raw).Trim().Split(' ')[0]
+   $actual = (Get-FileHash .\sdkt.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+   if ($actual -ne $expected) { throw "sdkt.exe SHA-256 mismatch" }
    .\sdkt.exe --version
    ```
 
