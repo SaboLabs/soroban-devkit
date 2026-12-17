@@ -26,6 +26,31 @@ pub trait AuditRule {
     fn severity(&self) -> Severity;
     /// Human-readable description of what the rule checks.
     fn description(&self) -> &'static str;
+    /// The code pattern this rule flags, in prose. Shown by
+    /// `sdkt audit --explain <RULE_ID>` under "Flags".
+    ///
+    /// The default keeps existing plugin rules compiling unchanged; they
+    /// simply report "not documented" until their authors override it.
+    fn flags(&self) -> &'static str {
+        "not documented"
+    }
+    /// Minimal Soroban fragment this rule would flag. Shown by
+    /// `sdkt audit --explain <RULE_ID>` as "Example (vulnerable)".
+    ///
+    /// The default keeps existing plugin rules compiling unchanged; they
+    /// simply report "not documented" until their authors override it.
+    fn example_vulnerable(&self) -> &'static str {
+        "not documented"
+    }
+    /// The same fragment with the flagged pattern fixed, so this rule
+    /// would pass it. Shown by `sdkt audit --explain <RULE_ID>` as
+    /// "Example (fixed)".
+    ///
+    /// The default keeps existing plugin rules compiling unchanged; they
+    /// simply report "not documented" until their authors override it.
+    fn example_fixed(&self) -> &'static str {
+        "not documented"
+    }
     /// Run the rule over the scanned functions and record findings.
     fn check(&self, scans: &[FnScan], ctx: &AuditContext, report: &mut AuditReport);
 }
@@ -1026,6 +1051,78 @@ mod tests {
     fn parse_error_is_reported() {
         let res = audit_source("this is not valid rust @@@");
         assert!(matches!(res, Err(AuditError::Parse(_))));
+    }
+
+    /// Issue #528: every built-in rule documents a vulnerable and a fixed
+    /// example for `sdkt audit --explain`, and the snippets are honest —
+    /// the vulnerable one is flagged by its own rule and the fixed one
+    /// passes it.
+    #[test]
+    fn all_rules_have_flagged_vulnerable_and_passing_fixed_examples() {
+        let rules = all_rules();
+        assert_eq!(rules.len(), 7, "expected the seven built-in rules");
+        for rule in &rules {
+            let vulnerable = rule.example_vulnerable();
+            let fixed = rule.example_fixed();
+            for (label, snippet) in [("vulnerable", vulnerable), ("fixed", fixed)] {
+                assert!(
+                    !snippet.trim().is_empty() && snippet != "not documented",
+                    "{} {label} example must be documented",
+                    rule.id()
+                );
+                let lines = snippet.lines().count();
+                assert!(
+                    (5..=15).contains(&lines),
+                    "{} {label} example must be 5-15 lines, got {lines}",
+                    rule.id()
+                );
+            }
+            assert_ne!(
+                vulnerable,
+                fixed,
+                "{} vulnerable and fixed examples must differ",
+                rule.id()
+            );
+            assert!(
+                !rule.flags().trim().is_empty() && rule.flags() != "not documented",
+                "{} flags explanation must be documented",
+                rule.id()
+            );
+            assert!(
+                has(&report_for(vulnerable), rule.id()),
+                "{} vulnerable example must be flagged by its own rule:\n{vulnerable}",
+                rule.id()
+            );
+            assert!(
+                !has(&report_for(fixed), rule.id()),
+                "{} fixed example must pass its own rule:\n{fixed}",
+                rule.id()
+            );
+        }
+    }
+
+    /// Issue #528 non-negotiable: a plugin rule written against the old
+    /// trait (id/severity/description/check only) still compiles and gets
+    /// "not documented" defaults for the explanation methods.
+    #[test]
+    fn legacy_rule_without_examples_gets_not_documented_defaults() {
+        struct Legacy;
+        impl AuditRule for Legacy {
+            fn id(&self) -> &'static str {
+                "LEGACY-001"
+            }
+            fn severity(&self) -> Severity {
+                Severity::Info
+            }
+            fn description(&self) -> &'static str {
+                "legacy plugin rule"
+            }
+            fn check(&self, _scans: &[FnScan], _ctx: &AuditContext, _report: &mut AuditReport) {}
+        }
+        let rule = Legacy;
+        assert_eq!(rule.flags(), "not documented");
+        assert_eq!(rule.example_vulnerable(), "not documented");
+        assert_eq!(rule.example_fixed(), "not documented");
     }
 
     // Compile-time guarantee that the rule structs implement the trait.

@@ -16,6 +16,30 @@ impl AuditRule for Auth001 {
     fn description(&self) -> &'static str {
         "Privileged/admin function must call require_auth()"
     }
+    fn flags(&self) -> &'static str {
+        "A privileged/admin-named function (e.g. mint, pause, set_admin, \
+         grant_role) whose body never calls require_auth(), \
+         require_auth_for_args(), or require_auth_for_caller()."
+    }
+    fn example_vulnerable(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Token {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let balance = read_balance(&env, &to);
+        env.storage().persistent().set(&to, &(balance + amount));
+    }
+}"#
+    }
+    fn example_fixed(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Token {
+    pub fn mint(env: Env, admin: Address, to: Address, amount: i128) {
+        admin.require_auth();
+        let balance = read_balance(&env, &to);
+        env.storage().persistent().set(&to, &(balance + amount));
+    }
+}"#
+    }
     fn check(&self, scans: &[FnScan], _ctx: &AuditContext, report: &mut AuditReport) {
         for s in scans {
             if crate::audit::is_privileged(&s.fn_name) && s.require_auth == 0 {
@@ -50,6 +74,29 @@ impl AuditRule for Auth002 {
     fn description(&self) -> &'static str {
         "Cross-contract invoke_contract() must be guarded by require_auth()"
     }
+    fn flags(&self) -> &'static str {
+        "A function that calls invoke_contract() or invoke_contract_light() \
+         without any require_auth() call in the same function."
+    }
+    fn example_vulnerable(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Vault {
+    pub fn relay(env: Env, pool: Address, amount: i128) -> i128 {
+        let args = vec![&env, amount.into_val(&env)];
+        env.invoke_contract(&pool, &symbol_short!("deposit"), args)
+    }
+}"#
+    }
+    fn example_fixed(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Vault {
+    pub fn relay(env: Env, caller: Address, pool: Address, amount: i128) -> i128 {
+        caller.require_auth();
+        let args = vec![&env, amount.into_val(&env)];
+        env.invoke_contract(&pool, &symbol_short!("deposit"), args)
+    }
+}"#
+    }
     fn check(&self, scans: &[FnScan], _ctx: &AuditContext, report: &mut AuditReport) {
         for s in scans {
             if s.invoke_contract > 0 && s.require_auth == 0 {
@@ -80,6 +127,28 @@ impl AuditRule for Auth003 {
     }
     fn description(&self) -> &'static str {
         "initialize()-style entrypoint must call require_auth()"
+    }
+    fn flags(&self) -> &'static str {
+        "An initialize()/init()-style entrypoint with no require_auth() \
+         call; when a contract spec is available, only exported \
+         initialize-style functions are flagged."
+    }
+    fn example_vulnerable(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Token {
+    pub fn initialize(env: Env, admin: Address) {
+        env.storage().instance().set(&symbol_short!("ADMIN"), &admin);
+    }
+}"#
+    }
+    fn example_fixed(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Token {
+    pub fn initialize(env: Env, admin: Address) {
+        admin.require_auth();
+        env.storage().instance().set(&symbol_short!("ADMIN"), &admin);
+    }
+}"#
     }
     fn check(&self, scans: &[FnScan], ctx: &AuditContext, report: &mut AuditReport) {
         for s in scans {
@@ -126,6 +195,34 @@ impl AuditRule for Auth004 {
     fn description(&self) -> &'static str {
         "Token transfer function must call require_auth() on source or destination"
     }
+    fn flags(&self) -> &'static str {
+        "A function named transfer, transfer_from, transferfrom, withdraw, \
+         or burn whose body never calls require_auth() on the source or \
+         destination account."
+    }
+    fn example_vulnerable(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Token {
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        let from_balance = read_balance(&env, &from);
+        let to_balance = read_balance(&env, &to);
+        env.storage().persistent().set(&from, &(from_balance - amount));
+        env.storage().persistent().set(&to, &(to_balance + amount));
+    }
+}"#
+    }
+    fn example_fixed(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Token {
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let from_balance = read_balance(&env, &from);
+        let to_balance = read_balance(&env, &to);
+        env.storage().persistent().set(&from, &(from_balance - amount));
+        env.storage().persistent().set(&to, &(to_balance + amount));
+    }
+}"#
+    }
     fn check(&self, scans: &[FnScan], _ctx: &AuditContext, report: &mut AuditReport) {
         for s in scans {
             // Match on the unqualified name so a transfer-style function
@@ -169,6 +266,31 @@ impl AuditRule for Move001 {
     fn description(&self) -> &'static str {
         "Local used as a call argument multiple times (possible move-after-use)"
     }
+    fn flags(&self) -> &'static str {
+        "The same bound local (parameter or let-binding) passed directly as \
+         a call argument two or more times in one function — the first use \
+         may move it, leaving the later uses invalid."
+    }
+    fn example_vulnerable(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Registry {
+    pub fn register(env: Env, owner: Address) {
+        owner.require_auth();
+        save_owner(&env, owner);
+        notify_owner(&env, owner);
+    }
+}"#
+    }
+    fn example_fixed(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Registry {
+    pub fn register(env: Env, owner: Address) {
+        owner.require_auth();
+        save_owner(&env, owner.clone());
+        notify_owner(&env, owner);
+    }
+}"#
+    }
     fn check(&self, scans: &[FnScan], _ctx: &AuditContext, report: &mut AuditReport) {
         for s in scans {
             // `usage` is a HashMap, so iterate a name-sorted snapshot:
@@ -205,6 +327,30 @@ impl AuditRule for Math001 {
     }
     fn description(&self) -> &'static str {
         "Division before multiplication may truncate numeric precision"
+    }
+    fn flags(&self) -> &'static str {
+        "A division whose result is subsequently multiplied in the same \
+         function (directly, through a let-binding, or via /= followed by \
+         *=); integer division truncates before the multiplication can \
+         restore scale. Constant-only division is exempt."
+    }
+    fn example_vulnerable(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Fees {
+    pub fn fee_quote(amount: i128, fee_bps: i128) -> i128 {
+        let fee = amount / 10_000 * fee_bps;
+        fee
+    }
+}"#
+    }
+    fn example_fixed(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Fees {
+    pub fn fee_quote(amount: i128, fee_bps: i128) -> i128 {
+        let fee = amount * fee_bps / 10_000;
+        fee
+    }
+}"#
     }
     fn check(&self, scans: &[FnScan], _ctx: &AuditContext, report: &mut AuditReport) {
         for scan in scans {
@@ -289,6 +435,35 @@ impl AuditRule for Cei001 {
     }
     fn description(&self) -> &'static str {
         "External invocation before state write — reordering may prevent reentrancy"
+    }
+    fn flags(&self) -> &'static str {
+        "A recognized external invocation (invoke_contract or \
+         invoke_contract_light) that appears before a recognized state \
+         write (set, write, put, remove, delete, or extend) in source \
+         order within the same function."
+    }
+    fn example_vulnerable(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Vault {
+    pub fn withdraw(env: Env, user: Address, pool: Address, amount: i128) -> i128 {
+        user.require_auth();
+        let args = vec![&env, amount.into_val(&env)];
+        let payout = env.invoke_contract(&pool, &symbol_short!("withdraw"), args);
+        env.storage().persistent().set(&user, &0_i128);
+        payout
+    }
+}"#
+    }
+    fn example_fixed(&self) -> &'static str {
+        r#"#[contractimpl]
+impl Vault {
+    pub fn withdraw(env: Env, user: Address, pool: Address, amount: i128) -> i128 {
+        user.require_auth();
+        env.storage().persistent().set(&user, &0_i128);
+        let args = vec![&env, amount.into_val(&env)];
+        env.invoke_contract(&pool, &symbol_short!("withdraw"), args)
+    }
+}"#
     }
     fn check(&self, scans: &[FnScan], _ctx: &AuditContext, report: &mut AuditReport) {
         for scan in scans {

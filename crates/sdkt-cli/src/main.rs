@@ -461,13 +461,19 @@ enum Commands {
     /// Static security analysis of a Soroban contract source file (Gap C)
     Audit {
         /// Rust source file(s) or directory path(s) to analyze
-        #[arg(required_unless_present = "list_rules", num_args = 1..)]
+        #[arg(required_unless_present_any = ["list_rules", "explain"], num_args = 1..)]
         paths: Vec<String>,
         #[arg(short, long, default_value = "pretty")]
         format: String,
         /// List available audit rules and exit
         #[arg(long, default_value_t = false)]
         list_rules: bool,
+        /// Explain one built-in audit rule by id (e.g. --explain MATH-001):
+        /// severity, description, the pattern it flags, and vulnerable /
+        /// fixed examples. No source path required; paths may still be
+        /// given and are ignored. Supports --format json.
+        #[arg(long, value_name = "RULE_ID", conflicts_with = "list_rules")]
+        explain: Option<String>,
         /// Disable a rule by id (repeatable), e.g. --disable MOVE-001
         #[arg(long, value_name = "RULE_ID", action = clap::ArgAction::Append)]
         disable: Vec<String>,
@@ -10643,6 +10649,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             paths,
             format,
             list_rules,
+            explain,
             disable,
             rules,
             no_plugins,
@@ -10699,6 +10706,57 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 AuditFormat::Json => OutputFormat::Json,
                 _ => OutputFormat::Pretty,
             };
+
+            if let Some(rule_id) = explain.as_deref() {
+                // Same policy as `--list-rules`: SARIF describes findings in
+                // a run, not rule documentation — reject early so automation
+                // never receives unexpected plain text on stdout.
+                if audit_fmt == AuditFormat::Sarif {
+                    eprintln!(
+                        "Error: --format sarif is not supported with --explain. \
+                         Use --format json or --format pretty."
+                    );
+                    process::exit(1);
+                }
+                // Built-in rules only (issue #528): plugin rules keep the
+                // one-line `--list-rules` listing until their authors
+                // implement the explanation methods.
+                let rules = sdkt_audit::all_rules();
+                let Some(rule) = rules.iter().find(|r| r.id() == rule_id) else {
+                    let valid: Vec<&str> = rules.iter().map(|r| r.id()).collect();
+                    eprintln!(
+                        "Error: unknown audit rule '{rule_id}'. Valid rule ids: {}",
+                        valid.join(", ")
+                    );
+                    process::exit(1);
+                };
+                if fmt == OutputFormat::Json {
+                    let doc = serde_json::json!({
+                        "id": rule.id(),
+                        "severity": rule.severity().to_string(),
+                        "description": rule.description(),
+                        "flags": rule.flags(),
+                        "example_vulnerable": rule.example_vulnerable(),
+                        "example_fixed": rule.example_fixed(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&doc)?);
+                } else {
+                    println!("{} ({})", rule.id(), rule.severity());
+                    println!();
+                    println!("Description:");
+                    println!("  {}", rule.description());
+                    println!();
+                    println!("Flags:");
+                    println!("  {}", rule.flags());
+                    println!();
+                    println!("Example (vulnerable):");
+                    println!("{}", rule.example_vulnerable());
+                    println!();
+                    println!("Example (fixed):");
+                    println!("{}", rule.example_fixed());
+                }
+                return Ok(());
+            }
 
             if list_rules {
                 // SARIF is not meaningful for listing rules — reject early so

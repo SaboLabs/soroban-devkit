@@ -1252,3 +1252,113 @@ fn audit_baseline_multi_file_and_duplicate_counting() {
         "unchanged finding should come from a.rs, got: {unchanged_file}"
     );
 }
+
+// ── Issue #528: `sdkt audit --explain <RULE_ID>` ────────────────────────────
+
+#[test]
+fn audit_explain_math001_prints_full_section() {
+    let out = sdkt()
+        .args(["audit", "--explain", "MATH-001"])
+        .output()
+        .expect("run sdkt audit --explain MATH-001");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    for needle in [
+        "MATH-001",
+        "warning",
+        "Division before multiplication may truncate numeric precision",
+        "Flags:",
+        "Example (vulnerable):",
+        "amount / 10_000 * fee_bps",
+        "Example (fixed):",
+        "amount * fee_bps / 10_000",
+    ] {
+        assert!(stdout.contains(needle), "missing {needle:?} in:\n{stdout}");
+    }
+    // The vulnerable example is shown before the fixed one.
+    assert!(
+        stdout.find("amount / 10_000 * fee_bps").unwrap()
+            < stdout.find("amount * fee_bps / 10_000").unwrap()
+    );
+}
+
+#[test]
+fn audit_explain_accepts_a_path_and_ignores_it() {
+    sdkt()
+        .args(["audit", "contract.rs", "--explain", "AUTH-001"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("AUTH-001"))
+        .stdout(predicates::str::contains("Example (fixed):"))
+        .stdout(predicates::str::contains("admin.require_auth()"));
+}
+
+#[test]
+fn audit_explain_json_is_one_object_with_documented_fields() {
+    let out = sdkt()
+        .args(["audit", "--explain", "AUTH-001", "--format", "json"])
+        .output()
+        .expect("run sdkt audit --explain AUTH-001 --format json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let obj = v.as_object().expect("JSON object, not array");
+    assert_eq!(obj["id"].as_str().unwrap(), "AUTH-001");
+    assert_eq!(obj["severity"].as_str().unwrap(), "critical");
+    assert_eq!(
+        obj["description"].as_str().unwrap(),
+        "Privileged/admin function must call require_auth()"
+    );
+    for field in ["flags", "example_vulnerable", "example_fixed"] {
+        let text = obj[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("{field} is a string"));
+        assert!(!text.trim().is_empty(), "{field} must be non-empty");
+        assert_ne!(text, "not documented", "{field} must be documented");
+    }
+    assert_ne!(obj["example_vulnerable"], obj["example_fixed"]);
+    assert!(obj["example_fixed"]
+        .as_str()
+        .unwrap()
+        .contains("require_auth()"));
+    assert!(!obj["example_vulnerable"]
+        .as_str()
+        .unwrap()
+        .contains("require_auth()"));
+}
+
+#[test]
+fn audit_explain_unknown_rule_exits_nonzero_and_lists_valid_ids() {
+    let out = sdkt()
+        .args(["audit", "--explain", "NOPE-000"])
+        .output()
+        .expect("run sdkt audit --explain NOPE-000");
+    assert!(!out.status.success(), "unknown rule id must exit non-zero");
+    let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+    assert!(stderr.contains("NOPE-000"), "names the id: {stderr}");
+    for rule in sdkt_audit::all_rules() {
+        assert!(
+            stderr.contains(rule.id()),
+            "lists valid id {}: {stderr}",
+            rule.id()
+        );
+    }
+}
+
+#[test]
+fn audit_explain_with_sarif_format_is_rejected() {
+    sdkt()
+        .args(["audit", "--explain", "MATH-001", "--format", "sarif"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--format sarif"))
+        .stderr(predicates::str::contains("--explain"));
+}
