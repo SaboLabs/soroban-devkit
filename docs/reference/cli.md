@@ -436,6 +436,13 @@ lock. If `sdkt.lock` exists but cannot be parsed, fetch refuses to run:
 it exits 1 with an error naming `sdkt.lock` and leaves the file
 byte-identical, rather than silently replacing it with an empty lock.
 Fix or remove the corrupt lock, then re-run fetch.
+`sdkt package fetch [--format pretty|json]` fetches every declared
+dependency and records the resolved state in `sdkt.lock`. With
+`--format json` stdout is always a JSON object of the shape
+`{"fetched": [{"name", "local_path", "resolved_rev", "already_present"}, ...]}`.
+A project with no `[dependencies]` is a success (exit 0) and prints
+`{"fetched": []}` in JSON mode, so scripts can always parse stdout; pretty
+mode prints `No dependencies to fetch.` instead.
 
 ### Synchronizing dependencies
 

@@ -2284,6 +2284,31 @@ fn package_fetch_preserves_contracts_in_valid_lock() {
         lock.contains("name = \"ghost\""),
         "dependency recorded: {lock}"
     );
+fn package_fetch_json_no_dependencies_prints_empty_fetched() {
+    // #318: a successful `--format json` fetch must always print a
+    // parseable JSON document, even with no [dependencies].
+    let tmp =
+        std::env::temp_dir().join(format!("sdkt-it-318-fetch-json-empty-{}", unique_suffix()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    write_manifest(&tmp, "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n");
+
+    let mut cmd = Command::cargo_bin("sdkt").expect("sdkt binary built");
+    cmd.current_dir(&tmp)
+        .args(["package", "fetch", "--format", "json"]);
+    let assert = cmd.assert().success();
+    let out = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    assert!(!out.trim().is_empty(), "stdout must not be empty: {out:?}");
+    // Parseable JSON reporting zero fetched entries (no serde_json in
+    // dev-dependencies; the shape is small and exact).
+    let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(compact, "{\"fetched\":[]}", "unexpected JSON shape: {out}");
+
+    // Pretty mode keeps its sentence.
+    let mut cmd = Command::cargo_bin("sdkt").expect("sdkt binary built");
+    cmd.current_dir(&tmp).args(["package", "fetch"]);
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("No dependencies to fetch."));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
