@@ -289,6 +289,215 @@ fn updated_tx_entries_resolve_against_real_cli() {
     }
 }
 
+/// Bidirectional parity for the storage/identity entries (#323): the same
+/// direction the tx.* check above added, extended to the four capabilities
+/// whose required_args had drifted from the CLI — storage.extend invented a
+/// positional and demoted `--ledgers` to optional, storage.restore omitted
+/// the required `--contract`, identity.fund omitted the required
+/// `--network-profile`, and identity.default declared `[name]` optional
+/// while the CLI requires `<NAME>`.
+///
+/// Unlike the tx.* commands, identity.fund and identity.default take a real
+/// required positional, so positionals are compared against the Usage line
+/// rather than forbidden outright.
+#[test]
+fn storage_and_identity_registry_omits_no_required_args() {
+    let mut errors = Vec::new();
+    let target_ids = [
+        "storage.extend",
+        "storage.restore",
+        "identity.fund",
+        "identity.default",
+    ];
+
+    for id in target_ids {
+        let c = sdkt_core::registry::find(id)
+            .unwrap_or_else(|| panic!("capability {id} not found in registry"));
+
+        let help =
+            help_for(c.command).unwrap_or_else(|| panic!("{}: command path not resolvable", c.id));
+        let usage_line = help
+            .lines()
+            .find(|l| l.trim_start().starts_with("Usage:"))
+            .unwrap_or_default();
+
+        // 1. Required flags direction: every required flag in the CLI Usage
+        // line must be present in the registry's required_args.
+        let registry_required_flags: std::collections::HashSet<&str> = c
+            .required_args
+            .iter()
+            .filter_map(|arg| {
+                let tok = arg.split_whitespace().next().unwrap_or_default();
+                tok.starts_with("--").then_some(tok)
+            })
+            .collect();
+
+        for tok in usage_line.split_whitespace() {
+            if tok.starts_with("--") && !tok.ends_with(']') {
+                let flag =
+                    tok.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '-' && ch != '_');
+                if flag.starts_with("--") && !registry_required_flags.contains(flag) {
+                    errors.push(format!(
+                        "{}: CLI requires flag `{flag}` in usage `{usage_line}`, but registry omits it from required_args",
+                        c.id
+                    ));
+                }
+            }
+        }
+
+        // 2. Positional direction: required positionals in the Usage line
+        // (`<NAME>`) and in the registry must agree. An optional-bracket
+        // placeholder (`[name]`) in required_args is drift by definition —
+        // required_args must not declare an argument optional. A `<...>`
+        // token immediately after a `--flag` is that flag's value
+        // placeholder, not a positional.
+        let mut usage_positionals: Vec<&str> = Vec::new();
+        let mut prev_was_flag = false;
+        for tok in usage_line.split_whitespace() {
+            if tok.starts_with('<') && tok.ends_with('>') && !prev_was_flag {
+                usage_positionals.push(tok);
+            }
+            prev_was_flag = tok.starts_with("--");
+        }
+        let registry_positionals: Vec<&str> = c
+            .required_args
+            .iter()
+            .copied()
+            .filter(|arg| !arg.starts_with("--"))
+            .collect();
+
+        for arg in &registry_positionals {
+            if arg.starts_with('[') {
+                errors.push(format!(
+                    "{}: registry declares optional notation `{arg}` in required_args, but the CLI requires it",
+                    c.id
+                ));
+            }
+        }
+        if usage_positionals.len() != registry_positionals.len() {
+            errors.push(format!(
+                "{}: CLI usage `{usage_line}` takes {} required positional(s) {usage_positionals:?}, but registry declares {:?}",
+                c.id,
+                usage_positionals.len(),
+                registry_positionals
+            ));
+        }
+
+        // 3. An unexpected extra positional must be rejected (exit 2) once
+        // every required argument is supplied — this catches an invented
+        // positional creeping back into the registry's argv shape.
+        let mut cmd = Command::cargo_bin("sdkt").expect("sdkt binary built");
+        cmd.args(c.command);
+        for arg in c.required_args {
+            let tok = arg.split_whitespace().next().unwrap_or_default();
+            if tok.starts_with("--") {
+                // --ledgers is a u32; a non-numeric dummy would be a clap
+                // value error (also exit 2) and mask the positional check.
+                cmd.arg(tok).arg(if tok == "--ledgers" {
+                    "100"
+                } else {
+                    "dummy_val"
+                });
+            } else {
+                cmd.arg("dummy_val");
+            }
+        }
+        cmd.arg("__unexpected_positional_test__");
+
+        let out = cmd.output().expect("run sdkt with unexpected positional");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(2) {
+            errors.push(format!(
+                "{}: CLI unexpectedly accepted an extra positional argument (exit code: {:?})",
+                c.id,
+                out.status.code()
+            ));
+        } else if !stderr.contains("unexpected argument '__unexpected_positional_test__'") {
+            errors.push(format!(
+                "{}: CLI exited with code 2 but stderr did not identify unexpected positional argument: {stderr}",
+                c.id
+            ));
+        }
+    }
+
+    assert!(
+        errors.is_empty(),
+        "registry/CLI parity errors found ({} entries):\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
+}
+
+/// The argv shapes the four updated entries imply (#323) must be accepted by
+/// the real CLI — i.e. fail later (unknown identity, unreachable RPC), never
+/// with a clap usage error. HOME is a scratch dir so identity lookups miss
+/// locally, and storage commands point at a closed local port so they fail
+/// offline instead of reaching a public RPC.
+#[test]
+fn updated_storage_and_identity_entries_resolve_against_real_cli() {
+    let home = std::env::temp_dir().join(format!("sdkt-registry-parity-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("create scratch HOME");
+
+    let contract = "CAD6KQYQTHJNKPFXNQMYWMDTMMOYBSVJQXHMEQZXPNPWLNVWZDMVMTDG";
+    let test_cases: [(&str, Vec<&str>); 4] = [
+        (
+            "storage.extend",
+            vec![
+                "storage",
+                "extend",
+                "--contract",
+                contract,
+                "--ledgers",
+                "100",
+                "--rpc-url",
+                "http://127.0.0.1:9",
+            ],
+        ),
+        (
+            "storage.restore",
+            vec![
+                "storage",
+                "restore",
+                "--contract",
+                contract,
+                "--envelope",
+                "AAAA",
+                "--dry-run",
+                "--rpc-url",
+                "http://127.0.0.1:9",
+            ],
+        ),
+        (
+            "identity.fund",
+            vec![
+                "identity",
+                "fund",
+                "wl-alice",
+                "--network-profile",
+                "dummy-profile",
+            ],
+        ),
+        ("identity.default", vec!["identity", "default", "wl-alice"]),
+    ];
+
+    for (id, argv) in test_cases {
+        let mut cmd = Command::cargo_bin("sdkt").expect("sdkt binary built");
+        cmd.args(&argv).env("HOME", &home);
+        let out = cmd
+            .output()
+            .unwrap_or_else(|e| panic!("{id}: failed to run sdkt: {e}"));
+        let code = out.status.code().unwrap_or(-1);
+        assert_ne!(
+            code,
+            2,
+            "{id} invocation `{argv:?}` was rejected by CLI with clap usage error (exit code 2). Stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn registry_exports_a_versioned_manifest() {
     let json = sdkt_core::registry::to_json().expect("serialize registry");
