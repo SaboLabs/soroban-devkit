@@ -3258,6 +3258,7 @@ async fn run_release_security(audit_paths: &[String], disable: &[String]) -> Sec
                     message: format!("Failed to read source: {}", e),
                     location: None,
                     file: Some(source_path.display().to_string()),
+                    line: None,
                 });
                 continue;
             }
@@ -3278,6 +3279,7 @@ async fn run_release_security(audit_paths: &[String], disable: &[String]) -> Sec
                     message: "Failed to parse Rust source".to_string(),
                     location: None,
                     file: Some(source_path.display().to_string()),
+                    line: None,
                 });
             }
         }
@@ -11229,6 +11231,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             message: format!("Failed to read source: {}", e),
                             location: None,
                             file: Some(source_path.display().to_string()),
+                            line: None,
                         };
 
                         let mut report = sdkt_audit::AuditReport::default();
@@ -11464,6 +11467,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             message: format!("Failed to audit source: {}", e),
                             location: None,
                             file: Some(source_path.display().to_string()),
+                            line: None,
                         };
 
                         let mut report = sdkt_audit::AuditReport::default();
