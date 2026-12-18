@@ -6,11 +6,12 @@ use sdkt_core::{ContractConfig, DevKitConfig, OutputFormat};
 use sdkt_rpc::inspect::StorageSummary;
 use sdkt_rpc::wasm::get_wasm_bytecode;
 use sdkt_rpc::{
-    estimate_dynamic_fee, extend_footprint, first_topic_filter, get_contract_events_page,
-    get_contract_events_paginated, get_next_sequence, get_ttl_info_for_keys, get_wasm_metadata,
-    inspect_account, inspect_contract, inspect_transaction, read_contract_state, restore_footprint,
-    simulate_transaction, GetEventsPagination, PaginationOptions, SorobanRpcClient, StorageKeyInfo,
-    TtlInfoSummary,
+    estimate_dynamic_fee_with_stats, extend_footprint, first_topic_filter,
+    get_account_transactions, get_contract_events_page, get_contract_events_paginated,
+    get_next_sequence, get_ttl_info_for_keys, get_wasm_metadata, inspect_account, inspect_contract,
+    inspect_transaction, read_contract_state, restore_footprint, simulate_transaction,
+    AccountTransactionsOptions, GetEventsPagination, PaginationOptions, SorobanRpcClient,
+    StorageKeyInfo, TtlInfoSummary,
 };
 use sdkt_storage::WasmCache;
 use sdkt_storage::{
@@ -21,7 +22,7 @@ use sdkt_xdr::abi_decode::decode_event_topics;
 use sdkt_xdr::decode_with_config;
 use sdkt_xdr::{
     build_invoke_transaction, sign_transaction, Ed25519Signer, InvokeTransactionParams, Network,
-    SigningError, SigningOptions,
+    PublicKeySigner, Signer, SigningError, SigningOptions,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -378,13 +379,17 @@ enum Commands {
         #[command(flatten)]
         net: NetworkArgs,
     },
-    /// Inspect an account's balances and signers
+    /// Inspect an account's balances and signers, or list its transactions
+    #[command(args_conflicts_with_subcommands = true)]
     Account {
-        /// Stellar account address (G... StrKey format)
+        /// Stellar account address (G... StrKey format). Used when no
+        /// subcommand is given; omit it when using a subcommand.
         #[arg(value_name = "ADDRESS")]
-        address: String,
+        address: Option<String>,
         #[arg(short, long, default_value = "pretty")]
         format: String,
+        #[command(subcommand)]
+        action: Option<AccountAction>,
         #[command(flatten)]
         net: NetworkArgs,
     },
@@ -456,13 +461,19 @@ enum Commands {
     /// Static security analysis of a Soroban contract source file (Gap C)
     Audit {
         /// Rust source file(s) or directory path(s) to analyze
-        #[arg(required_unless_present = "list_rules", num_args = 1..)]
+        #[arg(required_unless_present_any = ["list_rules", "explain"], num_args = 1..)]
         paths: Vec<String>,
         #[arg(short, long, default_value = "pretty")]
         format: String,
         /// List available audit rules and exit
         #[arg(long, default_value_t = false)]
         list_rules: bool,
+        /// Explain one built-in audit rule by id (e.g. --explain MATH-001):
+        /// severity, description, the pattern it flags, and vulnerable /
+        /// fixed examples. No source path required; paths may still be
+        /// given and are ignored. Supports --format json.
+        #[arg(long, value_name = "RULE_ID", conflicts_with = "list_rules")]
+        explain: Option<String>,
         /// Disable a rule by id (repeatable), e.g. --disable MOVE-001
         #[arg(long, value_name = "RULE_ID", action = clap::ArgAction::Append)]
         disable: Vec<String>,
@@ -550,6 +561,9 @@ enum Commands {
         /// Overwrite existing directory
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Template to generate (hello or token)
+        #[arg(long, value_parser = ["hello", "token"], default_value = "hello")]
+        template: String,
         /// Output format (pretty or json)
         #[arg(short, long, default_value = "pretty")]
         format: String,
@@ -588,7 +602,17 @@ enum Commands {
         /// Requires --old-wasm (the currently deployed WASM) to be supplied.
         #[arg(long, default_value_t = false)]
         deny_breaking: bool,
-        /// Path to the currently deployed (baseline) WASM, used with --deny-breaking.
+        /// Run release assurance before identity lookup and upload. Verification and
+        /// Contract Health are skipped because the contract is not deployed yet.
+        #[arg(long, requires = "wasm")]
+        release_assurance: bool,
+        /// Audit source file or directory for release preflight (repeatable).
+        #[arg(long, value_name = "PATH", requires = "release_assurance")]
+        preflight_audit: Vec<String>,
+        /// Fuzz evidence JSON for release preflight (repeatable).
+        #[arg(long, value_name = "FILE", requires = "release_assurance")]
+        preflight_fuzz_evidence: Vec<String>,
+        /// Path to the currently deployed (baseline) WASM, used by upgrade checks.
         #[arg(long, value_name = "WASM")]
         old_wasm: Option<String>,
         /// Timeout in seconds while waiting for the upload and create transactions to settle
@@ -623,17 +647,45 @@ enum Commands {
         /// Stellar contract ID (C...)
         #[arg(value_name = "CONTRACT_ID")]
         contract_id: String,
-        /// Function name
-        #[arg(value_name = "FUNCTION")]
-        function: String,
+        /// Function name (required unless --batch is given)
+        #[arg(value_name = "FUNCTION", required_unless_present = "batch")]
+        function: Option<String>,
         /// Typed arguments (e.g. u32:100, address:G..., string:hello, bool:true)
         #[arg(short, long, value_name = "TYPE:VALUE")]
         args: Vec<String>,
         /// Composite arguments as a JSON array; appended after --args values.
         #[arg(long, value_name = "JSON")]
         args_json: Vec<String>,
-        #[arg(short, long, default_value = "pretty")]
-        format: String,
+        /// Read call arguments from a JSON file (repeatable). The file must
+        /// contain a JSON array; each element is one argument: a string of
+        /// the form TYPE:VALUE (e.g. "u32:100") is parsed like one --args
+        /// value, and any other JSON value (number, bool, string, array,
+        /// object, null) is parsed like one --args-json element. File
+        /// arguments are appended after --args and --args-json, in flag
+        /// order (multiple files concatenate). An unreadable file, invalid
+        /// JSON, or a bad element fails before anything is submitted.
+        #[arg(long = "args-file", value_name = "PATH")]
+        args_file: Vec<String>,
+        /// Read a JSON array of read-only calls from FILE and execute them
+        /// sequentially through the single-call simulation path, printing one
+        /// JSON object keyed by function name (or each entry's `key`). Each
+        /// entry is `{ "function": "<NAME>", "args": ["u32:100", ...],
+        /// "args_json": ["[...]"], "key": "<OPTIONAL RESULT KEY>" }`.
+        /// Mutually exclusive with the positional FUNCTION and with --args /
+        /// --args-json. The first failing call stops the batch with a
+        /// non-zero exit; nothing is printed for a failed batch.
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with = "function",
+            conflicts_with = "args",
+            conflicts_with = "args_json",
+            conflicts_with = "args_file"
+        )]
+        batch: Option<String>,
+        /// Output format (pretty or json). Defaults to json in batch mode.
+        #[arg(short, long)]
+        format: Option<String>,
         /// Path to contract WASM for ABI-aware result decoding
         #[arg(long, value_name = "WASM")]
         abi: Option<String>,
@@ -659,6 +711,16 @@ enum Commands {
         /// Composite arguments as a JSON array; appended after --args values.
         #[arg(long, value_name = "JSON")]
         args_json: Vec<String>,
+        /// Read call arguments from a JSON file (repeatable). The file must
+        /// contain a JSON array; each element is one argument: a string of
+        /// the form TYPE:VALUE (e.g. "u32:100") is parsed like one --args
+        /// value, and any other JSON value (number, bool, string, array,
+        /// object, null) is parsed like one --args-json element. File
+        /// arguments are appended after --args and --args-json, in flag
+        /// order (multiple files concatenate). An unreadable file, invalid
+        /// JSON, or a bad element fails before anything is submitted.
+        #[arg(long = "args-file", value_name = "PATH")]
+        args_file: Vec<String>,
         /// Identity name whose account signs and pays for the invocation
         #[arg(short = 'I', long, default_value = "default")]
         identity: String,
@@ -684,6 +746,11 @@ enum Commands {
     Lock {
         #[command(subcommand)]
         action: LockCommand,
+    },
+    /// Validate or inspect project configuration (`.sdkt.toml`)
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
     },
     /// Validate, bundle, unpack, and inspect local package manifests
     Package {
@@ -810,18 +877,23 @@ enum TokenAction {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum FuzzAction {
     /// Run a deterministic fuzz campaign against a compiled contract
     Campaign {
-        /// Path to the compiled contract WASM file
+        /// Path to the compiled contract WASM file (optional when --config supplies campaign.wasm)
         #[arg(value_name = "WASM")]
-        wasm: String,
-        /// Deterministic seed (u64)
-        #[arg(long, value_name = "N", default_value_t = 0)]
-        seed: u64,
-        /// Number of cases to execute
-        #[arg(long, value_name = "N", default_value_t = 100)]
-        cases: usize,
+        wasm: Option<String>,
+        /// Path to a TOML campaign definition file. Precedence: explicit CLI flags
+        /// override config values; config values override built-in defaults.
+        #[arg(long, value_name = "FILE")]
+        config: Option<String>,
+        /// Deterministic seed (u64; default: 0)
+        #[arg(long, value_name = "N")]
+        seed: Option<u64>,
+        /// Number of cases to execute (default: 100)
+        #[arg(long, value_name = "N")]
+        cases: Option<usize>,
         /// Restrict the campaign to one exported function
         #[arg(long, value_name = "NAME")]
         function: Option<String>,
@@ -829,9 +901,9 @@ enum FuzzAction {
         #[arg(long, value_name = "DIR")]
         artifact_dir: Option<String>,
         /// Authorization mode for every case: no-auth | correct-auth |
-        /// wrong-auth (see the sdkt-fuzz docs for exact semantics)
-        #[arg(long, value_name = "MODE", default_value = "no-auth")]
-        auth: String,
+        /// wrong-auth (default: no-auth; see the sdkt-fuzz docs for exact semantics)
+        #[arg(long, value_name = "MODE")]
+        auth: Option<String>,
         /// Declare that a function must succeed: --expect-success NAME
         /// (repeatable). Violations become RETURN_MISMATCH or
         /// UNEXPECTED_ERROR findings.
@@ -849,9 +921,25 @@ enum FuzzAction {
         /// --sequence-length)
         #[arg(long, value_name = "N")]
         sequence_every: Option<usize>,
+        /// Map budget-class host errors to RESOURCE_LIMIT findings instead
+        /// of UNEXPECTED_ERROR. Opt-in; default off — resource exhaustion
+        /// is an outcome, not a verdict. Run-level: applies to every
+        /// expectation declared for this run.
+        #[arg(long)]
+        resource_limit_is_finding: bool,
+        /// Cap the per-case host budget at CPU:MEM instruction ceilings
+        /// (deterministic, not network-faithful) so the budget-exhaustion
+        /// path can be exercised at a known limit, e.g. --budget-capped 1:1
+        #[arg(long, value_name = "CPU:MEM")]
+        budget_capped: Option<String>,
         /// Replay every written artifact to verify determinism
         #[arg(long)]
         replay: bool,
+        /// Plan the campaign and print the case plan (case id, function,
+        /// mutation operators, auth mode) without executing anything or
+        /// writing artifacts
+        #[arg(long, conflicts_with = "replay")]
+        dry_run: bool,
         /// Output format (pretty | json | jsonl)
         #[arg(short, long, default_value = "pretty")]
         format: String,
@@ -864,6 +952,9 @@ enum FuzzAction {
         /// Path to the campaign WASM the artifact was produced from
         #[arg(long, value_name = "WASM")]
         wasm: String,
+        /// Output format (pretty | json | jsonl)
+        #[arg(short, long, default_value = "pretty")]
+        format: String,
     },
     /// Compare two campaign evidence files and report new, fixed, and
     /// persisting findings (read-only; exits 1 when new findings exist)
@@ -885,14 +976,33 @@ enum GenerateAction {
     /// Generate a typed Rust client from a compiled contract's ContractSpec
     Client {
         /// Path to the compiled contract WASM file
-        #[arg(value_name = "WASM")]
-        wasm: String,
+        #[arg(
+            value_name = "WASM",
+            required_unless_present = "contract",
+            conflicts_with = "contract"
+        )]
+        wasm: Option<String>,
+        /// Fetch the deployed contract's WASM from the network by contract ID (C...)
+        #[arg(long, value_name = "CONTRACT_ID", conflicts_with = "wasm")]
+        contract: Option<String>,
+        /// Network to query when --contract is used (testnet | mainnet | futurenet)
+        #[arg(
+            short,
+            long,
+            value_name = "NETWORK",
+            conflicts_with = "rpc_url",
+            conflicts_with = "network_profile",
+            conflicts_with = "network_passphrase"
+        )]
+        network: Option<String>,
         /// Output file path (prints to stdout if omitted)
         #[arg(short, long, value_name = "PATH")]
         output: Option<String>,
         /// Skip functions with unsupported types instead of aborting
         #[arg(long)]
         skip_unsupported: bool,
+        #[command(flatten)]
+        net: NetworkArgs,
     },
 }
 
@@ -1161,6 +1271,20 @@ enum TxAction {
         /// Base64 XDR transaction envelope or path to a file containing it
         #[arg(short, long)]
         envelope: String,
+        /// Verify each supplied signer's signature cryptographically (offline, no RPC)
+        #[arg(long)]
+        verify_signatures: bool,
+        /// Ed25519 public key (G...) whose signature must verify; repeatable, required with --verify-signatures
+        #[arg(long, value_name = "G...")]
+        signer: Vec<String>,
+        /// Network: testnet | mainnet | futurenet | custom:<passphrase> (mutually exclusive with --network-profile and --network-passphrase; defaults to testnet)
+        #[arg(
+            short,
+            long,
+            conflicts_with = "network_profile",
+            conflicts_with = "network_passphrase"
+        )]
+        network: Option<String>,
         #[arg(short, long, default_value = "pretty")]
         format: String,
     },
@@ -1314,6 +1438,42 @@ enum TxAction {
 }
 
 #[derive(Subcommand)]
+enum AccountAction {
+    /// List an account's transactions from Soroban RPC `getTransactions`
+    Transactions {
+        /// Stellar account address (G... StrKey format)
+        #[arg(value_name = "ADDRESS")]
+        address: String,
+        /// First ledger to scan from (inclusive). Default: latest ledger
+        /// minus 100, clamped to a minimum of 1.
+        #[arg(long, value_name = "N")]
+        start_ledger: Option<u32>,
+        /// RPC page size: transactions fetched per page (1-200, default 50)
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 50,
+            value_parser = clap::value_parser!(u32).range(1..=200)
+        )]
+        limit: u32,
+        /// Resume from a previous run's cursor; cannot combine with
+        /// `--start-ledger`
+        #[arg(long, value_name = "CURSOR")]
+        cursor: Option<String>,
+        /// Stop after N matching transactions (default 20)
+        #[arg(long, value_name = "N", default_value_t = 20)]
+        max_matches: usize,
+        /// Stop after N pages fetched (default 10)
+        #[arg(long, value_name = "N", default_value_t = 10)]
+        max_pages: usize,
+        #[arg(short, long, default_value = "pretty")]
+        format: String,
+        #[command(flatten)]
+        net: NetworkArgs,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProjectCommand {
     /// Register an existing contract in `.sdkt.toml` under
     /// `[contracts.<alias>]`. The entry is validated before anything is
@@ -1340,6 +1500,17 @@ enum ProjectCommand {
     },
     /// Show deployments recorded for the selected network profile.
     Status {
+        #[arg(short, long, default_value = "pretty")]
+        format: String,
+        /// Verify every recorded deployment still matches its recorded code on-chain.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Check health for every deployment recorded on the selected network
+    Health {
+        /// Severity threshold that triggers failure: at_risk | critical (default: critical)
+        #[arg(long, default_value = "critical", value_name = "LEVEL")]
+        fail_on: String,
         #[arg(short, long, default_value = "pretty")]
         format: String,
     },
@@ -1375,6 +1546,13 @@ enum ProjectCommand {
         /// contract (issue #89). See `sdkt deploy --no-verify`.
         #[arg(long, default_value_t = false)]
         no_verify: bool,
+        /// Preflight every deploying contract through release-assurance (Artifact,
+        /// Security, and Upgrade Safety when a prior deployment record exists;
+        /// Fuzz Evidence, Verification, and Contract Health are skipped) before
+        /// any WASM upload begins. Aborts the entire deploy if any contract
+        /// fails or errors.
+        #[arg(long, default_value_t = false)]
+        release_assurance: bool,
         #[arg(short, long, default_value = "pretty")]
         format: String,
     },
@@ -1396,6 +1574,16 @@ enum LockCommand {
     },
     /// Print the contents of `sdkt.lock` if present.
     Show {
+        #[arg(short, long, default_value = "pretty")]
+        format: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Validate `.sdkt.toml` schema and semantics offline (no network calls)
+    Validate {
+        /// Output format (pretty or json)
         #[arg(short, long, default_value = "pretty")]
         format: String,
     },
@@ -1705,7 +1893,7 @@ struct VerificationReport {
 /// Aggregates the existing read-only surfaces (`inspect_contract` +
 /// `StorageAnalyzer`) plus optional verification into one report.
 /// Serializes to the JSON schema in _PLAN.md §12.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct ContractHealthReport {
     contract_id: String,
     network: String,
@@ -1727,7 +1915,7 @@ struct ContractHealthReport {
 
 /// Storage subsection of [`ContractHealthReport`] (mirrors `StorageReport`
 /// field names; omits `total_size_bytes`/`entries` per _PLAN.md §12).
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct HealthStorage {
     total_entries: usize,
     instance_entries: usize,
@@ -1737,13 +1925,83 @@ struct HealthStorage {
     ttl: Option<HealthTtl>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct HealthTtl {
     minimum_ttl: u32,
     maximum_ttl: u32,
     average_ttl: u32,
     expiring_entries_count: usize,
     estimated_rent_cost: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ProjectHealthRow {
+    alias: String,
+    contract_id: String,
+    network: String,
+    health: String,
+    verdict: String,
+    #[serde(rename = "verified", skip_serializing_if = "Option::is_none")]
+    verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum_ttl: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expiring_entries_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_chain_wasm_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short_wasm_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage: Option<HealthStorage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<ContractHealthReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthFailOn {
+    AtRisk,
+    Critical,
+}
+
+fn health_severity_rank(health: &str) -> u8 {
+    match health {
+        "critical" => 0,
+        "not_found" => 1,
+        "error" => 2,
+        "at_risk" => 3,
+        "healthy" => 4,
+        _ => 5,
+    }
+}
+
+fn sort_project_health_rows(items: &mut [ProjectHealthRow]) {
+    items.sort_by(|a, b| {
+        health_severity_rank(&a.health)
+            .cmp(&health_severity_rank(&b.health))
+            .then_with(|| a.alias.cmp(&b.alias))
+    });
+}
+
+fn evaluate_health_rollup_failure(items: &[ProjectHealthRow], threshold: HealthFailOn) -> bool {
+    items.iter().any(|item| match threshold {
+        HealthFailOn::Critical => {
+            item.health == "critical" || item.health == "not_found" || item.health == "error"
+        }
+        HealthFailOn::AtRisk => {
+            item.health == "critical"
+                || item.health == "not_found"
+                || item.health == "error"
+                || item.health == "at_risk"
+        }
+    })
+}
+
+fn format_short_hash(hash: &str) -> String {
+    hash.chars().take(12).collect()
 }
 
 /// — Pure health-verdict derivation (no I/O, fully testable).
@@ -2284,6 +2542,19 @@ struct HealthResult {
     report: Option<ContractHealthReport>,
 }
 
+/// Network fit section (compares candidate size against live `ContractMaxSizeBytes`).
+#[derive(Debug, serde::Serialize)]
+struct NetworkFitResult {
+    #[serde(flatten)]
+    check: RaCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_size_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_contract_size_bytes: Option<u32>,
+}
+
+const RELEASE_ASSURANCE_SCHEMA_VERSION: u32 = 1;
+
 /// Aggregate, machine-readable release-assurance result.
 #[derive(Debug, serde::Serialize)]
 struct ReleaseAssuranceReport {
@@ -2294,12 +2565,19 @@ struct ReleaseAssuranceReport {
     upgrade_safety: UpgradeResult,
     verification: VerifyResult,
     health: HealthResult,
+    network_fit: NetworkFitResult,
     /// Fuzz evidence attached from a completed campaign
     /// (`--fuzz-evidence`); absent (and JSON-skipped) unless supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fuzz: Option<FuzzEvidenceResult>,
     release_status: String,
     reasons: Vec<String>,
+    /// Release-assurance report format version.
+    schema_version: u32,
+    /// CLI that produced this report.
+    tool: &'static str,
+    /// Version of the CLI build that produced this report.
+    version: &'static str,
 }
 
 /// Release-assurance section for a recorded fuzz campaign evidence file.
@@ -2525,7 +2803,7 @@ fn apply_size_policy_to_assurance(
     }
     report.artifact.check.status = RaStatus::Fail;
     // Re-aggregate with the existing model so status/reasons/exit stay coherent.
-    let statuses = [
+    let mut statuses = vec![
         report.artifact.check.status,
         report.security.check.status,
         report.upgrade_safety.check.status,
@@ -2538,33 +2816,61 @@ fn apply_size_policy_to_assurance(
             .map(|f| f.check.status)
             .unwrap_or(RaStatus::Pass),
     ];
+    if report.network_fit.check.status != RaStatus::Skipped {
+        statuses.push(report.network_fit.check.status);
+    }
     report.release_status = aggregate_release_status(&statuses);
     report.reasons.retain(|r| r != "Artifact: FAIL");
     report.reasons.insert(0, "Artifact: FAIL".to_string());
     Ok(())
 }
 
-/// Pretty-print the aggregate report to stdout.
-fn print_release_assurance_pretty(r: &ReleaseAssuranceReport) {
-    println!("Soroban Release Assurance");
-    println!("────────────────────────");
-    println!("Artifact        {}", r.artifact.check.status);
-    println!("Security        {}", r.security.check.status);
-    println!("Upgrade Safety  {}", r.upgrade_safety.check.status);
-    println!("Verification    {}", r.verification.check.status);
-    println!("Contract Health {}", r.health.check.status);
-    if let Some(f) = &r.fuzz {
-        println!("Fuzz Evidence   {}", f.check.status);
+/// Format the aggregate report pretty text.
+fn format_release_assurance_pretty(r: &ReleaseAssuranceReport) -> String {
+    let mut out = String::new();
+    out.push_str("Soroban Release Assurance\n");
+    out.push_str("────────────────────────\n");
+    out.push_str(&format!("Artifact        {}\n", r.artifact.check.status));
+    out.push_str(&format!("Security        {}\n", r.security.check.status));
+    out.push_str(&format!(
+        "Upgrade Safety  {}\n",
+        r.upgrade_safety.check.status
+    ));
+    out.push_str(&format!(
+        "Verification    {}\n",
+        r.verification.check.status
+    ));
+    out.push_str(&format!("Contract Health {}\n", r.health.check.status));
+    out.push_str(&format!("Network Fit     {}\n", r.network_fit.check.status));
+    if r.network_fit.check.status == RaStatus::Fail {
+        out.push_str(&format!("  {}\n", r.network_fit.check.detail));
     }
-    println!();
-    println!("RELEASE STATUS  {}", r.release_status.to_uppercase());
+    if let Some(f) = &r.fuzz {
+        out.push_str(&format!("Fuzz Evidence   {}\n", f.check.status));
+    }
+    out.push('\n');
+    out.push_str(&format!(
+        "RELEASE STATUS  {}\n",
+        r.release_status.to_uppercase()
+    ));
     if !r.reasons.is_empty() {
-        println!();
-        println!("Reasons:");
+        out.push('\n');
+        out.push_str("Reasons:\n");
         for reason in &r.reasons {
-            println!("  - {}", reason);
+            out.push_str(&format!("  - {}\n", reason));
         }
     }
+    out
+}
+
+/// Pretty-print the aggregate report to stdout.
+fn print_release_assurance_pretty(r: &ReleaseAssuranceReport) {
+    print!("{}", format_release_assurance_pretty(r));
+}
+
+/// Pretty-print the aggregate report to stderr (preserves parseable stdout in JSON mode).
+fn eprint_release_assurance_pretty(r: &ReleaseAssuranceReport) {
+    eprint!("{}", format_release_assurance_pretty(r));
 }
 
 /// Read-only release-assurance composition reusing the existing SDKT engines:
@@ -2710,7 +3016,22 @@ async fn run_release_assurance(
         },
     };
 
-    // ---- 6. FUZZ EVIDENCE (recorded, never executed here) ----
+    // ---- 6. NETWORK FIT (live ContractMaxSizeBytes vs candidate size) ----
+    let candidate_size_bytes = artifact.metadata.as_ref().map(|m| m.size_bytes);
+    let network_fit = if artifact.check.status != RaStatus::Pass {
+        evaluate_network_fit(None, None, None)
+    } else {
+        match sdkt_rpc::network_capture::capture_network_config(client).await {
+            Ok(cfg) => evaluate_network_fit(
+                candidate_size_bytes,
+                cfg.max_contract_size_bytes.value,
+                None,
+            ),
+            Err(e) => evaluate_network_fit(candidate_size_bytes, None, Some(&e.to_string())),
+        }
+    };
+
+    // ---- 7. FUZZ EVIDENCE (recorded, never executed here) ----
     //
     // `--fuzz-evidence` attaches the evidence JSON written by an already
     // completed `sdkt fuzz` campaign. Release assurance does not run
@@ -2718,22 +3039,21 @@ async fn run_release_assurance(
     // `Classification::Finding` entries count as security evidence.
     let (fuzz_evidence, fuzz_status) = read_fuzz_evidence(fuzz_evidence)?;
 
-    let statuses = [
+    let mut statuses = vec![
         artifact.check.status,
         security.check.status,
         upgrade.check.status,
         verification_result.check.status,
         health_result.check.status,
     ];
-    let release_status = match fuzz_status {
+    if network_fit.check.status != RaStatus::Skipped {
+        statuses.push(network_fit.check.status);
+    }
+    if let Some(fuzz) = fuzz_status {
         // Fold the recorded evidence status in as one more section.
-        Some(fuzz) => {
-            let mut all = statuses.to_vec();
-            all.push(fuzz);
-            aggregate_release_status(&all)
-        }
-        None => aggregate_release_status(&statuses),
-    };
+        statuses.push(fuzz);
+    }
+    let release_status = aggregate_release_status(&statuses);
 
     let mut reasons = Vec::new();
     for (label, s) in [
@@ -2742,6 +3062,7 @@ async fn run_release_assurance(
         ("Upgrade Safety", upgrade.check.status),
         ("Verification", verification_result.check.status),
         ("Contract Health", health_result.check.status),
+        ("Network Fit", network_fit.check.status),
     ] {
         if matches!(s, RaStatus::Fail | RaStatus::Error | RaStatus::Review) {
             reasons.push(format!("{}: {}", label, s));
@@ -2761,10 +3082,69 @@ async fn run_release_assurance(
         upgrade_safety: upgrade,
         verification: verification_result,
         health: health_result,
+        network_fit,
         fuzz: fuzz_evidence,
         release_status,
         reasons,
+        schema_version: RELEASE_ASSURANCE_SCHEMA_VERSION,
+        tool: "sdkt",
+        version: env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// Compare candidate artifact size against a captured `ContractMaxSizeBytes` limit.
+///
+/// - `Pass` when `candidate_size_bytes <= max_contract_size_bytes` (inclusive).
+/// - `Fail` when `candidate_size_bytes > max_contract_size_bytes`, naming both byte counts.
+/// - `Skipped` when either the candidate size or the network limit is unavailable.
+fn evaluate_network_fit(
+    candidate_size_bytes: Option<usize>,
+    max_contract_size_bytes: Option<u32>,
+    unavailable_reason: Option<&str>,
+) -> NetworkFitResult {
+    let Some(size) = candidate_size_bytes else {
+        return NetworkFitResult {
+            check: RaCheck {
+                status: RaStatus::Skipped,
+                detail: "candidate WASM artifact is invalid; network fit skipped".to_string(),
+            },
+            candidate_size_bytes: None,
+            max_contract_size_bytes,
+        };
+    };
+    let Some(limit) = max_contract_size_bytes else {
+        let reason =
+            unavailable_reason.unwrap_or("ContractMaxSizeBytes unavailable from network capture");
+        return NetworkFitResult {
+            check: RaCheck {
+                status: RaStatus::Skipped,
+                detail: format!("network limit unavailable ({reason}); network fit skipped"),
+            },
+            candidate_size_bytes: Some(size),
+            max_contract_size_bytes: None,
+        };
+    };
+    if size <= limit as usize {
+        NetworkFitResult {
+            check: RaCheck {
+                status: RaStatus::Pass,
+                detail: format!(
+                    "candidate size {size} bytes fits within network limit {limit} bytes"
+                ),
+            },
+            candidate_size_bytes: Some(size),
+            max_contract_size_bytes: Some(limit),
+        }
+    } else {
+        NetworkFitResult {
+            check: RaCheck {
+                status: RaStatus::Fail,
+                detail: format!("candidate size {size} bytes exceeds network limit {limit} bytes"),
+            },
+            candidate_size_bytes: Some(size),
+            max_contract_size_bytes: Some(limit),
+        }
+    }
 }
 
 /// Read a fuzz evidence JSON file produced by a completed `sdkt fuzz`
@@ -2886,7 +3266,9 @@ async fn run_release_security(audit_paths: &[String], disable: &[String]) -> Sec
         match sdkt_audit::audit_source_with(&source, &disabled_refs) {
             Ok(report) => {
                 for f in &report.findings {
-                    aggregate.add(f.clone());
+                    let mut finding = f.clone();
+                    finding.file = Some(source_path.display().to_string());
+                    aggregate.add(finding);
                 }
             }
             Err(_) => {
@@ -3025,6 +3407,115 @@ async fn run_release_upgrade_safety(
             verdict: None,
         }
     }
+}
+
+/// Guard that deletes a temporary file on drop so fetched previous-WASM bytes
+/// for `sdkt project deploy --release-assurance` are always cleaned up (#545).
+struct TempFileDropGuard(std::path::PathBuf);
+
+impl Drop for TempFileDropGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Preflight every deploying contract through `run_release_assurance` before
+/// any upload begins (#545).
+///
+/// Sections executed: Artifact, Security (against `contract.path`), and Upgrade
+/// Safety (when a prior deployment record exists for the alias, fetching the
+/// deployed bytes via `inspect_contract` -> `get_wasm_bytecode` into a temp
+/// file cleaned up on exit). Fuzz Evidence, Verification, and Contract Health
+/// are skipped by construction (`contract_id: None`, `fuzz_evidence: None`).
+async fn preflight_project_release_assurance(
+    client: &SorobanRpcClient,
+    deploying: &[sdkt_core::project::ResolvedContract],
+    record_file: &sdkt_core::deployment::DeploymentRecordFile,
+    network_key: &str,
+    network_name: &str,
+    fmt: OutputFormat,
+) -> Result<(), String> {
+    for contract in deploying {
+        let wasm_str = contract.wasm_artifact.to_string_lossy().into_owned();
+        if !contract.wasm_artifact.exists() {
+            return Err(format!(
+                "release-assurance preflight failed for '{}': unreadable WASM '{}'",
+                contract.alias, wasm_str
+            ));
+        }
+
+        // If a deployment record exists for this alias, fetch the deployed
+        // WASM bytes via inspect_contract -> get_wasm_bytecode into a temp file.
+        let mut _temp_guard: Option<TempFileDropGuard> = None;
+        let mut prev_wasm_path: Option<String> = None;
+        if let Some(rec) = record_file.record_for(network_key, &contract.alias) {
+            if let Ok(ins) = inspect_contract(client, &rec.contract_id).await {
+                if let Ok(prev_bytes) = get_wasm_bytecode(client, &ins.wasm_hash).await {
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "sdkt-preflight-prev-{}-{}.wasm",
+                        contract.alias,
+                        std::process::id()
+                    ));
+                    let write_res = std::fs::write(&tmp_path, &prev_bytes);
+                    write_res.map_err(|e| {
+                        format!(
+                            "release-assurance preflight failed for '{}': cannot write temporary previous WASM: {e}",
+                            contract.alias
+                        )
+                    })?;
+                    prev_wasm_path = Some(tmp_path.to_string_lossy().into_owned());
+                    _temp_guard = Some(TempFileDropGuard(tmp_path));
+                }
+            }
+        }
+
+        let audit_paths = vec![contract.path.clone()];
+        let report = run_release_assurance(
+            client,
+            &wasm_str,
+            prev_wasm_path.as_deref(),
+            &audit_paths,
+            &[],
+            None,
+            network_name,
+            None,
+        )
+        .await
+        .map_err(|e| {
+            format!(
+                "release-assurance preflight failed for '{}': {e}",
+                contract.alias
+            )
+        })?;
+
+        if fmt != OutputFormat::Json {
+            println!(
+                "  • Preflight '{}': {} (Artifact: {}, Security: {}, Upgrade Safety: {})",
+                contract.alias,
+                report.release_status,
+                report.artifact.check.status,
+                report.security.check.status,
+                report.upgrade_safety.check.status
+            );
+        }
+
+        if report.release_status == "FAIL"
+            || report.artifact.check.status == RaStatus::Error
+            || report.security.check.status == RaStatus::Error
+            || report.upgrade_safety.check.status == RaStatus::Error
+        {
+            let reasons = if report.reasons.is_empty() {
+                report.release_status.clone()
+            } else {
+                report.reasons.join(", ")
+            };
+            return Err(format!(
+                "release-assurance preflight failed for '{}': {}",
+                contract.alias, reasons
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parse a `--salt` value (40 hex chars) into a 20-byte deployment salt.
@@ -3208,6 +3699,402 @@ fn parse_format_str(s: &str) -> OutputFormat {
         other => {
             eprintln!("Invalid format '{}'. Use 'json' or 'pretty'.", other);
             process::exit(2);
+        }
+    }
+}
+
+/// One entry of a `--batch` file for `sdkt call`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchCall {
+    /// Function to invoke (must exist in the ABI when one is available).
+    function: String,
+    /// Typed arguments in the existing `TYPE:VALUE` syntax.
+    args: Vec<String>,
+    /// Composite arguments as JSON arrays.
+    args_json: Vec<String>,
+    /// Key the decoded result is filed under in the batch output. Defaults
+    /// to the function name and must be unique across the batch.
+    key: String,
+}
+
+/// Parse and validate a `--batch` file's contents.
+///
+/// The file must contain a JSON array of objects shaped
+/// `{ "function": "<NAME>", "args": [...], "args_json": [...],
+/// "key": "<OPTIONAL>" }`. `args` / `args_json` are optional per entry;
+/// `key` defaults to the function name and must be unique across the batch.
+///
+/// Every failure names the offending entry by its 0-based index, and
+/// duplicate keys are rejected here — before any network call is made —
+/// because the whole file is validated before execution starts.
+fn parse_batch_file(text: &str) -> Result<Vec<BatchCall>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("batch file is not valid JSON: {e}"))?;
+    let entries = value
+        .as_array()
+        .ok_or("batch file must contain a JSON array of calls")?;
+    if entries.is_empty() {
+        return Err("batch file contains no calls".to_string());
+    }
+    let mut calls = Vec::with_capacity(entries.len());
+    let mut seen_keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| format!("batch entry {i}: must be a JSON object"))?;
+        let function = obj
+            .get("function")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("batch entry {i}: missing \"function\""))?
+            .to_string();
+        let args = parse_batch_string_array(obj.get("args"), i, "args")?;
+        let args_json = parse_batch_string_array(obj.get("args_json"), i, "args_json")?;
+        let key = match obj.get("key") {
+            Some(v) => v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("batch entry {i}: \"key\" must be a non-empty string"))?
+                .to_string(),
+            None => function.clone(),
+        };
+        if let Some(prev) = seen_keys.get(&key) {
+            return Err(format!(
+                "batch entry {i}: duplicate key \"{key}\" (first used by batch entry {prev})"
+            ));
+        }
+        seen_keys.insert(key.clone(), i);
+        calls.push(BatchCall {
+            function,
+            args,
+            args_json,
+            key,
+        });
+    }
+    Ok(calls)
+}
+
+/// Read one optional `args` / `args_json` field of a batch entry: absent
+/// means no arguments; present must be an array of strings.
+fn parse_batch_string_array(
+    value: Option<&serde_json::Value>,
+    index: usize,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                format!("batch entry {index}: \"{field}\" must be a JSON array of strings")
+            })?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(
+                    item.as_str()
+                        .ok_or_else(|| {
+                            format!(
+                                "batch entry {index}: \"{field}\" must be a JSON array of strings"
+                            )
+                        })?
+                        .to_string(),
+                );
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Check every batch entry against the ABI spec: each entry's function must
+/// be declared in the spec. Runs before any entry executes, so an unknown
+/// function is a usage error naming the entry index.
+fn validate_batch_functions(
+    entries: &[BatchCall],
+    spec: &sdkt_wasm::ContractSpec,
+) -> Result<(), String> {
+    for (i, entry) in entries.iter().enumerate() {
+        if !spec.functions.iter().any(|f| f.name == entry.function) {
+            let name = entry.function.as_str();
+            return Err(format!(
+                "batch entry {i}: unknown function \"{name}\" (not found in ABI)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Render batch results as a single JSON object mapping each entry key to
+/// its decoded result, preserving file order. Built by hand (rather than
+/// `serde_json::json!`) because `serde_json::Map` sorts keys unless the
+/// `preserve_order` feature is enabled.
+fn format_batch_json(results: &[(String, String)]) -> Result<String, String> {
+    let mut out = String::from("{");
+    for (i, (key, value)) in results.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(key).map_err(|e| e.to_string())?);
+        out.push(':');
+        out.push_str(&serde_json::to_string(value).map_err(|e| e.to_string())?);
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// Execute a `--batch` file: every entry runs sequentially through the
+/// same read-only simulation + ABI-decoding path as a single `sdkt call`
+/// (zero-fake sequence, never signed or submitted), and one result object
+/// is printed at the end.
+///
+/// Validation is deliberately front-loaded: the file is parsed, every
+/// entry's arguments are encoded, and (when an ABI is available) every
+/// function name is checked — all before the first simulation. A usage
+/// problem therefore fails fast with exit code 2 and no network call is
+/// made for a rejected batch. The first entry whose simulation fails stops
+/// the batch with an error naming its index and function, and no result
+/// object is printed.
+async fn run_call_batch(
+    contract_id: &str,
+    alias: Option<&str>,
+    batch_path: &str,
+    fmt: OutputFormat,
+    abi: Option<&String>,
+    abi_contract: Option<&String>,
+    net: &NetworkArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sdkt_rpc::simulate_transaction;
+    use sdkt_xdr::scval_from_base64;
+
+    let text = match std::fs::read_to_string(batch_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Error: cannot read batch file '{batch_path}': {e}");
+            process::exit(2);
+        }
+    };
+    let entries = match parse_batch_file(&text) {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            process::exit(2);
+        }
+    };
+
+    // Encode every entry's arguments up front, so a bad argument is a
+    // usage error before any entry runs.
+    let mut entry_args: Vec<Vec<String>> = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let name = entry.function.as_str();
+        let mut parsed = match parse_typed_args(&entry.args, true) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error: batch entry {i} ({name}): {e}");
+                process::exit(2);
+            }
+        };
+        for json in &entry.args_json {
+            match sdkt_xdr::json_args_to_base64(json) {
+                Ok(mut more) => parsed.append(&mut more),
+                Err(e) => {
+                    eprintln!("Error: batch entry {i} ({name}): {e}");
+                    process::exit(2);
+                }
+            }
+        }
+        entry_args.push(parsed);
+    }
+
+    // Resolve network config (no I/O) and the ABI spec once, before
+    // executing any entry.
+    let network_config = resolve_network_config(
+        net.rpc_url.clone(),
+        net.network_passphrase.clone(),
+        net.network_profile.clone(),
+    )?;
+    let client = SorobanRpcClient::from_config(&network_config);
+    let abi_spec = commands::abi::resolve_abi_spec(abi, abi_contract, &client)
+        .await
+        .map_err(Box::<dyn std::error::Error>::from)?;
+    if let Some(spec) = &abi_spec {
+        if let Err(e) = validate_batch_functions(&entries, spec) {
+            eprintln!("Error: {e}");
+            process::exit(2);
+        }
+    }
+
+    let mut results: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let name = entry.function.as_str();
+        // Read-only: zero-fake sequence, exactly as the single-call path.
+        // This transaction is never signed or submitted — only simulated.
+        let params = sdkt_xdr::builder::InvokeTransactionParams {
+            source_account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into(),
+            sequence: 0,
+            fee: 0,
+            contract_id: contract_id.to_string(),
+            function: entry.function.clone(),
+            args: entry_args[i].clone(),
+            memo: None,
+        };
+        let envelope = sdkt_xdr::builder::build_invoke_transaction(&params)
+            .map_err(|e| format!("batch entry {i} ({name}): failed to build transaction: {e}"))?;
+        match simulate_transaction(&client, &envelope).await {
+            Ok(resp) => {
+                if let Some(err) = &resp.error {
+                    return Err(format!("batch entry {i} ({name}): simulation error: {err}").into());
+                }
+                let result_raw = resp
+                    .results
+                    .first()
+                    .map(|r| r.xdr.clone())
+                    .unwrap_or_default();
+                // Decode exactly as the single-call path does.
+                let result_display = if result_raw.is_empty() {
+                    "(void)".into()
+                } else if let Some(spec) = &abi_spec {
+                    match scval_from_base64(&result_raw) {
+                        Some(scval) => {
+                            if spec
+                                .functions
+                                .iter()
+                                .find(|f| f.name == entry.function)
+                                .is_none()
+                            {
+                                eprintln!(
+                                    "warning: function '{name}' not found in ABI — showing raw result"
+                                );
+                            }
+                            sdkt_xdr::abi_decode::decode_with_abi(spec, &scval, None).label
+                        }
+                        None => {
+                            eprintln!("warning: could not parse result ScVal — showing raw result");
+                            result_raw.clone()
+                        }
+                    }
+                } else {
+                    result_raw.clone()
+                };
+                results.push((entry.key.clone(), result_display));
+            }
+            Err(e) => {
+                return Err(format!("batch entry {i} ({name}): RPC simulation failed: {e}").into());
+            }
+        }
+    }
+
+    if fmt == OutputFormat::Json {
+        let results_json = format_batch_json(&results)?;
+        if let Some(a) = alias {
+            println!(
+                "{{\"contract\":{},\"alias\":{},\"results\":{results_json}}}",
+                serde_json::to_string(contract_id)?,
+                serde_json::to_string(a)?,
+            );
+        } else {
+            println!("{results_json}");
+        }
+    } else {
+        println!("Contract:  {}", format_contract_display(contract_id, alias));
+        for (entry, (_, display)) in entries.iter().zip(results.iter()) {
+            println!("== {} ==", entry.key);
+            println!("Function:  {}", entry.function);
+            println!("Result:    {display}");
+        }
+    }
+    Ok(())
+}
+
+/// Run `sdkt account transactions <ADDRESS>`: list an account's
+/// transactions from Soroban RPC `getTransactions`.
+///
+/// Read-only: no signing, no submission, no Horizon request. The scan is
+/// bounded (`--max-matches`, `--max-pages`, terminal empty page, exhausted cursor)
+/// and results keep the RPC's ascending ledger order (oldest first).
+#[allow(clippy::too_many_arguments)]
+async fn run_account_transactions(
+    address: String,
+    start_ledger: Option<u32>,
+    limit: u32,
+    cursor: Option<String>,
+    max_matches: usize,
+    max_pages: usize,
+    format: String,
+    net: NetworkArgs,
+) {
+    if sdkt_xdr::decode_account_id(&address).is_err() {
+        eprintln!("Invalid account address '{address}'. Expected a G... StrKey address.");
+        process::exit(2);
+    }
+    if cursor.is_some() && start_ledger.is_some() {
+        eprintln!(
+            "--cursor cannot be combined with --start-ledger: a request carrying --cursor must omit --start-ledger; resume with the cursor alone"
+        );
+        process::exit(2);
+    }
+    if max_matches == 0 {
+        eprintln!("--max-matches must be at least 1");
+        process::exit(2);
+    }
+    if max_pages == 0 {
+        eprintln!("--max-pages must be at least 1");
+        process::exit(2);
+    }
+
+    let fmt = parse_format_str(&format);
+    let client = resolve_rpc_client(
+        net.rpc_url.clone(),
+        net.network_passphrase.clone(),
+        net.network_profile.clone(),
+    );
+    let options = AccountTransactionsOptions {
+        start_ledger,
+        cursor,
+        limit,
+        max_matches,
+        max_pages,
+    };
+    match get_account_transactions(&client, &address, options).await {
+        Ok(scan) => {
+            if fmt == OutputFormat::Json {
+                match serde_json::to_string(&scan) {
+                    Ok(json_str) => println!("{json_str}"),
+                    Err(e) => {
+                        eprintln!("Error serializing account transactions: {e}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                println!("Account transactions for {address}:");
+                println!();
+                if scan.transactions.is_empty() {
+                    println!("  (no transactions in the scanned range)");
+                } else {
+                    for tx in &scan.transactions {
+                        println!(
+                            "  Ledger: {}  TxHash: {}  Status: {}  Fee: {}",
+                            tx.ledger,
+                            tx.tx_hash,
+                            tx.status,
+                            tx.fee_charged.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                }
+                println!();
+                println!(
+                    "Scanned: {}  Matched: {}  Pages: {}",
+                    scan.scanned, scan.matched, scan.pages
+                );
+                println!(
+                    "Retention: oldestLedger {} - latestLedger {}",
+                    scan.oldest_ledger, scan.latest_ledger
+                );
+                if let Some(cursor) = &scan.next_cursor {
+                    println!("Next cursor: {cursor}");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("Error fetching account transactions: {e}");
+            process::exit(1);
         }
     }
 }
@@ -3424,6 +4311,149 @@ fn print_signatures(indent: &str, signatures: &[sdkt_xdr::envelope::SignatureVie
             Some(signer) => println!("{}  - ed25519, {}", indent, signer),
             None => println!("{}  - hint {} (signer not in envelope)", indent, sig.hint),
         }
+    }
+}
+
+/// Print the structural validation report (pretty or JSON), unchanged.
+fn print_validation_report(
+    report: &sdkt_core::validation::TransactionValidationReport,
+    fmt: OutputFormat,
+) {
+    if fmt == OutputFormat::Json {
+        println!("{}", serde_json::to_string(report).unwrap());
+    } else {
+        println!("Validation Report:");
+        if report.valid {
+            println!("  Status: VALID");
+        } else {
+            println!("  Status: INVALID");
+        }
+        if !report.errors.is_empty() {
+            println!("  Errors:");
+            for err in &report.errors {
+                println!("    - {}", err.message());
+            }
+        }
+        if !report.warnings.is_empty() {
+            println!("  Warnings:");
+            for warn in &report.warnings {
+                println!("    - {:?}", warn);
+            }
+        }
+    }
+}
+
+/// One signer's verification outcome for `tx validate --verify-signatures`.
+#[derive(serde::Serialize)]
+struct SignerVerification {
+    address: String,
+    hint: String,
+    status: String,
+    candidates: usize,
+}
+
+/// An envelope signature matching no supplied signer.
+#[derive(serde::Serialize)]
+struct UnmatchedSignature {
+    index: usize,
+    hint: String,
+}
+
+/// The full signature-verification result for one envelope.
+struct SignatureVerification {
+    signers: Vec<SignerVerification>,
+    unmatched: Vec<UnmatchedSignature>,
+}
+
+/// The outer envelope signatures (a fee-bump envelope contributes only the
+/// outer signatures, matching `verify_signature`).
+fn outer_signatures(
+    envelope: &stellar_xdr::TransactionEnvelope,
+) -> &[stellar_xdr::DecoratedSignature] {
+    match envelope {
+        stellar_xdr::TransactionEnvelope::TxV0(e) => &e.signatures,
+        stellar_xdr::TransactionEnvelope::Tx(e) => &e.signatures,
+        stellar_xdr::TransactionEnvelope::TxFeeBump(e) => &e.signatures,
+    }
+}
+
+/// Human-readable network name for the signature report.
+fn network_display_name(network: &Network) -> String {
+    match network {
+        Network::Testnet => "testnet".to_string(),
+        Network::Mainnet => "mainnet".to_string(),
+        Network::Futurenet => "futurenet".to_string(),
+        Network::Custom(p) => p.clone(),
+    }
+}
+
+/// Verify every supplied signer against one parsed envelope (offline).
+///
+/// Returns the per-signer status and candidate count plus the unmatched
+/// signatures. Fails only when the envelope hash cannot be computed.
+fn verify_signatures_for_envelope(
+    env_b64: &str,
+    signers: &[PublicKeySigner],
+    addresses: &[String],
+    network: &Network,
+) -> Result<SignatureVerification, String> {
+    let envelope = <stellar_xdr::TransactionEnvelope as stellar_xdr::ReadXdr>::from_xdr_base64(
+        env_b64,
+        stellar_xdr::Limits::none(),
+    )
+    .map_err(|e| format!("invalid transaction envelope: {}", e))?;
+    let opts = SigningOptions::with(network.clone());
+    let mut results = Vec::new();
+    let mut signer_hints: Vec<[u8; 4]> = Vec::new();
+    for (address, signer) in addresses.iter().zip(signers.iter()) {
+        let status = sdkt_xdr::verify_signature_status(&envelope, signer, &opts)
+            .map_err(|e| format!("cannot compute envelope hash: {}", e))?;
+        let pubkey = signer.public_key_bytes();
+        let hint = [pubkey[28], pubkey[29], pubkey[30], pubkey[31]];
+        signer_hints.push(hint);
+        let candidates = outer_signatures(&envelope)
+            .iter()
+            .filter(|s| s.hint.0 == hint)
+            .count();
+        results.push(SignerVerification {
+            address: address.clone(),
+            hint: hex::encode(hint),
+            status: status.as_str().to_string(),
+            candidates,
+        });
+    }
+    let mut unmatched = Vec::new();
+    for (index, sig) in outer_signatures(&envelope).iter().enumerate() {
+        if !signer_hints.contains(&sig.hint.0) {
+            unmatched.push(UnmatchedSignature {
+                index,
+                hint: hex::encode(sig.hint.0),
+            });
+        }
+    }
+    Ok(SignatureVerification {
+        signers: results,
+        unmatched,
+    })
+}
+
+/// Print the `Signatures:` section of a validation report.
+fn print_signature_verification(v: &SignatureVerification, network: &Network) {
+    println!("Signatures:");
+    println!("  Network: {}", network_display_name(network));
+    for s in &v.signers {
+        let word = if s.candidates == 1 {
+            "candidate"
+        } else {
+            "candidates"
+        };
+        println!(
+            "  - {} {} hint {} ({} {})",
+            s.status, s.address, s.hint, s.candidates, word
+        );
+    }
+    for u in &v.unmatched {
+        println!("  - UNMATCHED #{} hint {}", u.index, u.hint);
     }
 }
 
@@ -3786,6 +4816,78 @@ fn parse_typed_args(args: &[String], strict: bool) -> Result<Vec<String>, String
     Ok(parsed)
 }
 
+/// Typed-argument type names accepted by [`parse_typed_args`] in strict
+/// mode. A string element in an `--args-file` array whose prefix before
+/// the first `:` is one of these is parsed as a `--args` TYPE:VALUE
+/// element; any other JSON value is parsed as one `--args-json` element.
+const TYPED_ARG_TYPES: &[&str] = &[
+    "u32",
+    "i32",
+    "u64",
+    "i64",
+    "timepoint",
+    "duration",
+    "u128",
+    "i128",
+    "bool",
+    "string",
+    "symbol",
+    "bytes",
+    "address",
+];
+
+/// Load `--args-file` arguments (#509), shared by `sdkt call` and
+/// `sdkt invoke`. Each file contains a JSON array; elements are encoded
+/// in file order and files concatenate in flag order. The file is parsed
+/// as JSON only — never as shell, with no expansion or interpolation.
+/// Any failure is a one-line error naming the file, raised before any
+/// transaction is built or submitted.
+fn load_args_files(paths: &[String]) -> Result<Vec<String>, String> {
+    let mut parsed = Vec::new();
+    for path in paths {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("--args-file {path}: cannot read file: {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&content)
+            .map_err(|e| format!("--args-file {path}: invalid JSON: {e}"))?;
+        let elements = value
+            .as_array()
+            .ok_or_else(|| format!("--args-file {path}: expected a JSON array of arguments"))?;
+        for (index, element) in elements.iter().enumerate() {
+            let encoded = match element {
+                serde_json::Value::String(text)
+                    if text.split_once(':').is_some_and(|(t, _)| {
+                        TYPED_ARG_TYPES.contains(&t.to_lowercase().as_str())
+                    }) =>
+                {
+                    parse_typed_args(std::slice::from_ref(text), true)
+                }
+                other => sdkt_xdr::json_args_to_base64(
+                    &serde_json::Value::Array(vec![other.clone()]).to_string(),
+                )
+                .map_err(|e| e.to_string()),
+            }
+            .map_err(|e| format!("--args-file {path}: element {index}: {e}"))?;
+            parsed.extend(encoded);
+        }
+    }
+    Ok(parsed)
+}
+
+/// Assemble call/invoke arguments in documented order (#509): `--args`,
+/// then `--args-json`, then `--args-file` contents in flag order.
+fn assemble_call_args(
+    args: &[String],
+    args_json: &[String],
+    args_file: &[String],
+) -> Result<Vec<String>, String> {
+    let mut parsed = parse_typed_args(args, true)?;
+    for json in args_json {
+        parsed.extend(sdkt_xdr::json_args_to_base64(json).map_err(|e| e.to_string())?);
+    }
+    parsed.extend(load_args_files(args_file)?);
+    Ok(parsed)
+}
+
 fn render_contract_interface(spec: &sdkt_wasm::ContractSpec, markdown: bool) -> String {
     let mut out = String::new();
     let heading = if markdown {
@@ -4096,7 +5198,10 @@ fn run_encode(values: &[String]) -> Result<String, String> {
 
 #[cfg(test)]
 mod encode_tests {
-    use super::{parse_typed_args, run_encode, validate_poll_pair};
+    use super::{
+        format_batch_json, parse_batch_file, parse_typed_args, run_encode,
+        validate_batch_functions, validate_poll_pair,
+    };
 
     #[test]
     fn poll_pair_defaults_are_valid() {
@@ -4289,6 +5394,120 @@ mod encode_tests {
             }
         }
     }
+    #[test]
+    fn batch_file_parses_entries_with_default_keys() {
+        let calls =
+            parse_batch_file(r#"[{"function": "name"}, {"function": "decimals", "key": "dec"}]"#)
+                .expect("valid batch file");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function, "name");
+        assert_eq!(calls[0].key, "name");
+        assert!(calls[0].args.is_empty());
+        assert!(calls[0].args_json.is_empty());
+        assert_eq!(calls[1].function, "decimals");
+        assert_eq!(calls[1].key, "dec");
+    }
+
+    #[test]
+    fn batch_file_accepts_args_and_args_json() {
+        let calls = parse_batch_file(
+            r#"[{"function": "balance", "args": ["address:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"], "args_json": ["[1, 2]"]}]"#,
+        )
+        .expect("valid batch file");
+        assert_eq!(calls[0].args.len(), 1);
+        assert_eq!(calls[0].args_json.len(), 1);
+        assert_eq!(calls[0].key, "balance");
+    }
+
+    #[test]
+    fn batch_file_rejects_duplicate_keys() {
+        let err =
+            parse_batch_file(r#"[{"function": "name"}, {"function": "symbol", "key": "name"}]"#)
+                .expect_err("duplicate keys must be rejected");
+        assert!(err.contains("batch entry 1"), "{err}");
+        assert!(err.contains("duplicate key"), "{err}");
+    }
+
+    #[test]
+    fn batch_file_rejects_duplicate_function_names_without_keys() {
+        // Two entries for the same function default to the same key.
+        let err = parse_batch_file(r#"[{"function": "name"}, {"function": "name"}]"#)
+            .expect_err("default-key duplicates must be rejected");
+        assert!(err.contains("batch entry 1"), "{err}");
+        assert!(err.contains("duplicate key"), "{err}");
+    }
+
+    #[test]
+    fn batch_file_rejects_missing_function() {
+        let err = parse_batch_file(r#"[{"args": ["u32:1"]}, {"function": "name"}]"#)
+            .expect_err("missing function must be rejected");
+        assert!(err.contains("batch entry 0"), "{err}");
+        assert!(err.contains("missing \"function\""), "{err}");
+    }
+
+    #[test]
+    fn batch_file_rejects_malformed_json() {
+        let err = parse_batch_file("[{").expect_err("malformed JSON must be rejected");
+        assert!(err.contains("not valid JSON"), "{err}");
+    }
+
+    #[test]
+    fn batch_file_rejects_non_array() {
+        let err = parse_batch_file(r#"{"function": "name"}"#)
+            .expect_err("non-array top level must be rejected");
+        assert!(err.contains("JSON array"), "{err}");
+    }
+
+    #[test]
+    fn batch_file_rejects_empty_array() {
+        let err = parse_batch_file("[]").expect_err("empty batch must be rejected");
+        assert!(err.contains("no calls"), "{err}");
+    }
+
+    #[test]
+    fn batch_file_rejects_non_string_args() {
+        let err = parse_batch_file(r#"[{"function": "name", "args": [42]}]"#)
+            .expect_err("non-string args must be rejected");
+        assert!(err.contains("batch entry 0"), "{err}");
+    }
+
+    #[test]
+    fn batch_file_rejects_non_object_entry() {
+        let err = parse_batch_file(r#"["name"]"#).expect_err("non-object entry must be rejected");
+        assert!(err.contains("batch entry 0"), "{err}");
+    }
+
+    #[test]
+    fn batch_json_output_preserves_file_order() {
+        let out = format_batch_json(&[
+            ("name".to_string(), "\"My Token\"".to_string()),
+            ("decimals".to_string(), "u32(7)".to_string()),
+        ])
+        .expect("rendering must succeed");
+        assert_eq!(out, r#"{"name":"\"My Token\"","decimals":"u32(7)"}"#);
+    }
+
+    #[test]
+    fn batch_function_validation_rejects_unknown_function() {
+        let spec = sdkt_wasm::ContractSpec {
+            env_meta: None,
+            functions: vec![sdkt_wasm::ContractFunction {
+                name: "hello".to_string(),
+                doc: String::new(),
+                parameters: vec![],
+                outputs: vec![],
+            }],
+            custom_types: vec![],
+            events: vec![],
+        };
+        let entries = parse_batch_file(r#"[{"function": "hello"}, {"function": "nope"}]"#)
+            .expect("valid batch file");
+        let err = validate_batch_functions(&entries, &spec)
+            .expect_err("unknown function must be rejected");
+        assert!(err.contains("batch entry 1"), "{err}");
+        assert!(err.contains("unknown function"), "{err}");
+        assert!(err.contains("nope"), "{err}");
+    }
 }
 
 /// One contract in a `project deploy --dry-run` plan.
@@ -4316,6 +5535,76 @@ struct DryRunContract {
 /// the identity's public key, read from the identity store only), never
 /// submits, and never writes `.sdkt-deployments.json`. Without
 /// `--skip-deployed` it makes no RPC calls at all.
+/// Result of resolving a contract reference (`C...` ID or `@alias`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedContractRef {
+    contract_id: String,
+    alias: Option<String>,
+}
+
+/// Compute the deployment record network key for a resolved `NetworkArgs` + passphrase.
+fn deployment_network_key(net: &NetworkArgs, passphrase: &str) -> String {
+    sdkt_core::deployment::network_key(
+        if net.network_passphrase.is_some() {
+            None
+        } else {
+            net.network_profile.as_deref()
+        },
+        passphrase,
+    )
+}
+
+/// Resolve a contract reference (`C...` ID or `@alias`) against `record_path`.
+///
+/// Bare contract IDs pass through untouched without reading `record_path`.
+/// `@alias` references are looked up under `network_key`; missing aliases or a
+/// missing record file produce a one-line error naming both the alias and profile.
+fn resolve_contract_ref_from_path(
+    raw: &str,
+    network_key: &str,
+    record_path: &Path,
+) -> Result<ResolvedContractRef, String> {
+    let Some(alias) = raw.strip_prefix('@') else {
+        return Ok(ResolvedContractRef {
+            contract_id: raw.to_string(),
+            alias: None,
+        });
+    };
+    if alias.is_empty() {
+        return Err(format!(
+            "Unknown deployment alias '@' for network profile '{network_key}'"
+        ));
+    }
+    let record_file = sdkt_core::deployment::DeploymentRecordFile::read(record_path)?;
+    match record_file.record_for(network_key, alias) {
+        Some(record) => Ok(ResolvedContractRef {
+            contract_id: record.contract_id.clone(),
+            alias: Some(alias.to_string()),
+        }),
+        None => Err(format!(
+            "Unknown deployment alias '@{alias}' for network profile '{network_key}' (not found in {})",
+            record_path.display()
+        )),
+    }
+}
+
+/// Resolve a contract reference against the default `.sdkt-deployments.json`.
+fn resolve_contract_ref(raw: &str, network_key: &str) -> Result<ResolvedContractRef, String> {
+    resolve_contract_ref_from_path(
+        raw,
+        network_key,
+        Path::new(sdkt_core::deployment::DEPLOYMENT_RECORD_FILE),
+    )
+}
+
+/// Format a contract ID for pretty output, appending `(alias @...)` when resolved from an alias.
+fn format_contract_display(contract_id: &str, alias: Option<&str>) -> String {
+    match alias {
+        Some(a) => format!("{contract_id} (alias @{a})"),
+        None => contract_id.to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn project_deploy_dry_run(
     config: &DevKitConfig,
@@ -4342,14 +5631,7 @@ async fn project_deploy_dry_run(
         "Test SDF Future Network ; October 2022" => sdkt_xdr::sign::Network::Futurenet,
         other => sdkt_xdr::sign::Network::Custom(other.to_string()),
     };
-    let network_key = sdkt_core::deployment::network_key(
-        if net.network_passphrase.is_some() {
-            None
-        } else {
-            net.network_profile.as_deref()
-        },
-        &network_config.passphrase,
-    );
+    let network_key = deployment_network_key(net, &network_config.passphrase);
     let record_path = Path::new(sdkt_core::deployment::DEPLOYMENT_RECORD_FILE);
     let record_file = sdkt_core::deployment::DeploymentRecordFile::read(record_path)?;
 
@@ -4681,6 +5963,103 @@ mod tx_status_tests {
     fn failed_result_still_decodes_as_a_transaction_result() {
         let decoded = decode_tx_status_result(&failed_result_xdr(), HASH).unwrap();
         assert!(decoded["result"]["tx_failed"].is_array(), "{decoded}");
+    }
+}
+
+/// Execute `sdkt config validate` (#565): offline two-stage validation of `.sdkt.toml`.
+fn run_config_validate(fmt: OutputFormat) {
+    let config_path = Path::new(".sdkt.toml");
+    if !config_path.exists() {
+        if fmt == OutputFormat::Json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "valid": true,
+                    "problems": []
+                }))
+                .unwrap()
+            );
+        } else {
+            println!("No .sdkt.toml found; default configuration applies.");
+            println!("Configuration is valid");
+        }
+        return;
+    }
+
+    let base_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let content = match fs::read_to_string(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let problems = vec![sdkt_core::ConfigProblem {
+                section: ".sdkt.toml".to_string(),
+                key: "io".to_string(),
+                message: format!("cannot read .sdkt.toml: {e}"),
+            }];
+            render_config_problems(&problems, fmt);
+            process::exit(1);
+        }
+    };
+
+    // Stage 1: schema validation on raw TOML text
+    let stage1 = sdkt_core::validate_config_schema(&content);
+    if !stage1.is_empty() {
+        render_config_problems(&stage1, fmt);
+        process::exit(1);
+    }
+
+    // Parse into DevKitConfig (catches type mismatches after clean schema pass)
+    let cfg = match DevKitConfig::from_toml(&content) {
+        Ok(c) => c,
+        Err(e) => {
+            let problems = vec![sdkt_core::ConfigProblem {
+                section: ".sdkt.toml".to_string(),
+                key: "deserialize".to_string(),
+                message: format!("invalid configuration value in .sdkt.toml: {e}"),
+            }];
+            render_config_problems(&problems, fmt);
+            process::exit(1);
+        }
+    };
+
+    // Stage 2: semantic validation on parsed struct
+    if let Err(stage2) = cfg.validate(base_dir) {
+        render_config_problems(&stage2, fmt);
+        process::exit(1);
+    }
+
+    if fmt == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "valid": true,
+                "problems": []
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("Configuration is valid");
+    }
+}
+
+fn render_config_problems(problems: &[sdkt_core::ConfigProblem], fmt: OutputFormat) {
+    if fmt == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "valid": false,
+                "problems": problems
+            }))
+            .unwrap()
+        );
+    } else {
+        for p in problems {
+            eprintln!("error: {}.{}: {}", p.section, p.key, p.message);
+        }
+        eprintln!("{} problem(s) found", problems.len());
     }
 }
 
@@ -5224,20 +6603,32 @@ fn resolve_sign_network(
     }
 
     if let Some(net_str) = network {
-        return match net_str.trim().to_ascii_lowercase().as_str() {
+        // Match built-in labels case-insensitively, but keep the exact
+        // custom passphrase (case and whitespace) for `Network::Custom`.
+        let trimmed = net_str.trim();
+        return match trimmed.to_ascii_lowercase().as_str() {
             "testnet" => Ok(Network::Testnet),
             "mainnet" => Ok(Network::Mainnet),
             "futurenet" => Ok(Network::Futurenet),
-            other if other.starts_with("custom:") => Ok(Network::parse(other)),
-            _ => Err(format!(
-                "invalid network '{}' (expected testnet|mainnet|futurenet|custom:<passphrase>)",
-                net_str
-            )),
+            _ => {
+                if trimmed.to_ascii_lowercase().starts_with("custom:") {
+                    Ok(Network::parse(net_str))
+                } else {
+                    Err(format!(
+                        "invalid network '{}' (expected testnet|mainnet|futurenet|custom:<passphrase>)",
+                        net_str
+                    ))
+                }
+            }
         };
     }
 
     let profile_passphrase = if let Some(profile_name) = network_profile {
-        let store = NetworkStore::new().map_err(|e| format!("cannot open network store: {}", e))?;
+        // `open` never creates the store directory: verification is a
+        // read-only command, so a missing profile must fail without
+        // changing the filesystem.
+        let store =
+            NetworkStore::open().map_err(|e| format!("cannot open network store: {}", e))?;
         let profile = store
             .get(profile_name)
             .map_err(|e| format!("network profile '{}' not found: {}", profile_name, e))?;
@@ -5441,6 +6832,7 @@ async fn upgrade_assurance_against_deployed(
 async fn run_upgrade_safety(
     client: &SorobanRpcClient,
     contract_id: &str,
+    alias: Option<&str>,
     candidate_bytes: &[u8],
     network: &str,
     fmt: OutputFormat,
@@ -5449,26 +6841,42 @@ async fn run_upgrade_safety(
         upgrade_assurance_against_deployed(client, contract_id, candidate_bytes, network).await?;
 
     if fmt == OutputFormat::Json {
-        println!(
-            "{}",
+        let json_str = if let Some(alias) = alias {
+            let mut output = serde_json::to_value(&verdict).map_err(|e| format!("{}", e))?;
+            output["contract_id"] = serde_json::json!(contract_id);
+            output["alias"] = serde_json::json!(alias);
+            serde_json::to_string_pretty(&output).map_err(|e| format!("{}", e))?
+        } else {
             serde_json::to_string_pretty(&verdict).map_err(|e| format!("{}", e))?
-        );
+        };
+        println!("{json_str}");
     } else {
         print_upgrade_verdict(&verdict);
         println!();
         println!(
             "Baseline: live contract {} on {} (WASM {})",
-            contract_id, network, wasm_hash
+            format_contract_display(contract_id, alias),
+            network,
+            wasm_hash
         );
     }
     Ok(())
 }
 
+/// Directory names pruned during recursive source discovery: build output
+/// (`target`, `node_modules`) and VCS internals (`.git`) hold generated or
+/// vendored `.rs` files that are not the project's own sources. Auditing
+/// them wastes time and reports findings against code the operator does
+/// not own. Matched by name at any depth.
+const SKIPPED_DISCOVERY_DIRS: &[&str] = &["target", ".git", "node_modules"];
+
 fn collect_rust_sources(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
     if path.is_file() {
         // Preserve the single-file audit behavior for explicitly supplied source
         // files, including temporary files without a `.rs` extension. Directory
-        // discovery below remains restricted to Rust source files.
+        // discovery below remains restricted to Rust source files. An
+        // explicitly supplied file is audited even inside a skipped
+        // directory (e.g. a generated file under `target/` passed directly).
         return Ok(vec![path.to_path_buf()]);
     }
 
@@ -5480,6 +6888,9 @@ fn collect_rust_sources(path: &std::path::Path) -> Result<Vec<std::path::PathBuf
     }
 
     let mut files = Vec::new();
+    // The supplied root itself is always traversed, even if it is named
+    // like a skipped directory — the operator pointed at it explicitly.
+    // Only directories discovered below it are pruned by name.
     let mut stack = vec![path.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
@@ -5489,6 +6900,13 @@ fn collect_rust_sources(path: &std::path::Path) -> Result<Vec<std::path::PathBuf
             let file_type = entry.file_type()?;
 
             if file_type.is_dir() {
+                let name = entry.file_name();
+                if SKIPPED_DISCOVERY_DIRS
+                    .iter()
+                    .any(|skipped| name.as_os_str() == *skipped)
+                {
+                    continue;
+                }
                 stack.push(entry_path);
             } else if file_type.is_file() && entry_path.extension().is_some_and(|ext| ext == "rs") {
                 files.push(entry_path);
@@ -5498,6 +6916,67 @@ fn collect_rust_sources(path: &std::path::Path) -> Result<Vec<std::path::PathBuf
 
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod collect_rust_sources_tests {
+    use super::*;
+
+    fn fixture_tree(label: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "sdkt-collect-sources-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in [
+            "src/lib.rs",
+            "src/nested/mod.rs",
+            "target/debug/build/pkg/out/generated.rs",
+            "crates/inner/target/release/generated.rs",
+            "crates/inner/src/lib.rs",
+            ".git/hooks/sample.rs",
+            "node_modules/dep/index.rs",
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "// fixture\n").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn directory_discovery_skips_generated_and_vcs_dirs_at_any_depth() {
+        let root = fixture_tree("skip");
+        let discovered = collect_rust_sources(&root).expect("discovery succeeds");
+        let relative: Vec<String> = discovered
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            relative,
+            vec![
+                "crates/inner/src/lib.rs".to_string(),
+                "src/lib.rs".to_string(),
+                "src/nested/mod.rs".to_string(),
+            ],
+            "only project sources, in deterministic sorted order"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicitly_supplied_file_inside_skipped_dir_is_still_collected() {
+        let root = fixture_tree("explicit");
+        let generated = root.join("target/debug/build/pkg/out/generated.rs");
+        let discovered = collect_rust_sources(&generated).expect("single file succeeds");
+        assert_eq!(discovered, vec![generated]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -6010,8 +7489,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
             let fmt = parse_format_str(&format);
             let cfg = load_config();
-            if let Err(e) = cfg.validate() {
-                fail_cli(e, json_mode);
+            if let Err(problems) = cfg.validate(Path::new(".")) {
+                let msg = problems
+                    .iter()
+                    .map(|p| format!("{}.{}: {}", p.section, p.key, p.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                fail_cli(msg, json_mode);
             }
             let decoded = match decode_payload_with_optional_abi(
                 &input,
@@ -6874,11 +8358,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 parse_format_str(&format)
             };
-            let client = resolve_rpc_client(
+            let network_config = match resolve_network_config(
                 net.rpc_url.clone(),
                 net.network_passphrase.clone(),
                 net.network_profile.clone(),
-            );
+            ) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    process::exit(1);
+                }
+            };
+            let network_key = deployment_network_key(&net, &network_config.passphrase);
+            let resolved_contract = resolve_contract_ref(&contract_id, &network_key)?;
+            let client = SorobanRpcClient::from_config(&network_config);
 
             // Load ABI spec if provided for storage decoding
             let contract_spec = if let Some(wasm_path) = abi.as_ref() {
@@ -6903,10 +8396,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
-            match inspect_contract(&client, &contract_id).await {
+            match inspect_contract(&client, &resolved_contract.contract_id).await {
                 Ok(inspection) => {
                     if fmt == OutputFormat::Json {
                         let mut output = serde_json::to_value(&inspection)?;
+                        if let Some(alias) = &resolved_contract.alias {
+                            output["alias"] = serde_json::json!(alias);
+                        }
                         if let Some(spec) = contract_spec.as_ref() {
                             output["abi_spec"] = serde_json::to_value(spec)?;
                         }
@@ -6923,7 +8419,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                         println!("Contract Inspection");
-                        println!("Contract ID: {}", inspection.contract_id);
+                        println!(
+                            "Contract ID: {}",
+                            format_contract_display(
+                                &inspection.contract_id,
+                                resolved_contract.alias.as_deref()
+                            )
+                        );
                         println!("WASM Hash: {}", inspection.wasm_hash);
                         println!("Storage Keys: {}", inspection.storage_keys.len());
 
@@ -6967,6 +8469,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     process::exit(1);
                 }
             };
+            let network_key = deployment_network_key(&net, &target.config.passphrase);
+            let resolved_contract = resolve_contract_ref(&contract, &network_key)?;
             let client = target.client;
             let network = target.network_name;
 
@@ -6985,7 +8489,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         });
                         match run_upgrade_safety(
                             &client,
-                            &contract,
+                            &resolved_contract.contract_id,
+                            resolved_contract.alias.as_deref(),
                             &candidate_bytes,
                             &network,
                             fmt,
@@ -7014,20 +8519,41 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
 
-            match verify_contract(&client, &contract, local_bytes.as_deref(), &network).await {
+            match verify_contract(
+                &client,
+                &resolved_contract.contract_id,
+                local_bytes.as_deref(),
+                &network,
+            )
+            .await
+            {
                 Ok(report) => {
                     if fmt == OutputFormat::Json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                        let json_str = if let Some(alias) = &resolved_contract.alias {
+                            let mut output = serde_json::to_value(&report).unwrap_or_else(|e| {
                                 eprintln!("Error serializing report: {}", e);
                                 process::exit(1);
-                            })
-                        );
+                            });
+                            output["alias"] = serde_json::json!(alias);
+                            serde_json::to_string_pretty(&output)
+                        } else {
+                            serde_json::to_string_pretty(&report)
+                        }
+                        .unwrap_or_else(|e| {
+                            eprintln!("Error serializing report: {}", e);
+                            process::exit(1);
+                        });
+                        println!("{json_str}");
                     } else {
                         println!("Contract Verification Report");
                         println!("============================");
-                        println!("Contract ID : {}", report.contract_id);
+                        println!(
+                            "Contract ID : {}",
+                            format_contract_display(
+                                &report.contract_id,
+                                resolved_contract.alias.as_deref()
+                            )
+                        );
                         println!("Network     : {}", report.network);
                         println!("On-chain WASM: {}", report.on_chain_wasm_hash);
                         if let (Some(lh), Some(sz)) =
@@ -7089,6 +8615,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     process::exit(1);
                 }
             };
+            let network_key = deployment_network_key(&net, &target.config.passphrase);
+            let resolved_contract = resolve_contract_ref(&contract, &network_key)?;
             let client = target.client;
             let network = target.network_name;
 
@@ -7104,20 +8632,41 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
 
-            match contract_health(&client, &contract, local_bytes.as_deref(), &network).await {
+            match contract_health(
+                &client,
+                &resolved_contract.contract_id,
+                local_bytes.as_deref(),
+                &network,
+            )
+            .await
+            {
                 Ok(report) => {
                     if fmt == OutputFormat::Json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&report).unwrap_or_else(|e| {
+                        let json_str = if let Some(alias) = &resolved_contract.alias {
+                            let mut output = serde_json::to_value(&report).unwrap_or_else(|e| {
                                 eprintln!("Error serializing report: {}", e);
                                 process::exit(1);
-                            })
-                        );
+                            });
+                            output["alias"] = serde_json::json!(alias);
+                            serde_json::to_string_pretty(&output)
+                        } else {
+                            serde_json::to_string_pretty(&report)
+                        }
+                        .unwrap_or_else(|e| {
+                            eprintln!("Error serializing report: {}", e);
+                            process::exit(1);
+                        });
+                        println!("{json_str}");
                     } else {
                         println!("Contract Health Report");
                         println!("=======================");
-                        println!("Contract ID : {}", report.contract_id);
+                        println!(
+                            "Contract ID : {}",
+                            format_contract_display(
+                                &report.contract_id,
+                                resolved_contract.alias.as_deref()
+                            )
+                        );
                         println!("Network     : {}", report.network);
                         println!("Health      : {}", report.health.to_uppercase());
                         if let Some(v) = report.verified {
@@ -7285,8 +8834,48 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("  Envelope:        {}", result.envelope);
                 }
             }
-            TxAction::Validate { envelope, format } => {
+            TxAction::Validate {
+                envelope,
+                verify_signatures,
+                signer,
+                network,
+                format,
+            } => {
                 let fmt = parse_format_str(&format);
+
+                // Usage errors (exit 2) before any work: verification needs
+                // at least one named signer, and every signer must parse as
+                // a G... public key (an S... secret is rejected). A --signer
+                // without --verify-signatures is also a usage error, so a
+                // script cannot mistake a structural-only exit 0 for a
+                // verified signer.
+                if !verify_signatures && !signer.is_empty() {
+                    eprintln!("Error: --signer requires --verify-signatures");
+                    process::exit(2);
+                }
+                let mut distinct_signers: Vec<String> = Vec::new();
+                if verify_signatures {
+                    if signer.is_empty() {
+                        eprintln!("Error: --verify-signatures requires at least one --signer");
+                        process::exit(2);
+                    }
+                    for value in &signer {
+                        if !distinct_signers.contains(value) {
+                            distinct_signers.push(value.clone());
+                        }
+                    }
+                }
+                let mut signers: Vec<PublicKeySigner> = Vec::new();
+                for value in &distinct_signers {
+                    match PublicKeySigner::from_strkey(value) {
+                        Ok(pk) => signers.push(pk),
+                        Err(_) => {
+                            eprintln!("Error: invalid --signer: expected a G... public key");
+                            process::exit(2);
+                        }
+                    }
+                }
+
                 let env_data = match resolve_tx_input(&envelope) {
                     Ok(s) => s,
                     Err(e) => {
@@ -7298,31 +8887,84 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 use sdkt_core::validation::validate_base64;
                 let report = validate_base64(env_data.trim());
 
-                if fmt == OutputFormat::Json {
-                    let json_str = serde_json::to_string(&report)?;
-                    println!("{}", json_str);
-                } else {
-                    println!("Validation Report:");
-                    if report.valid {
-                        println!("  Status: VALID");
+                // Signature verification runs only on a structurally valid
+                // envelope; a failing structural report prints unchanged and
+                // exits 1 with no signature section. The network is resolved
+                // only here, so a stale --network-profile cannot block
+                // structural-only validation.
+                let verification: Option<(SignatureVerification, Network)> =
+                    if verify_signatures && report.valid {
+                        // Resolve the network (passphrase only; no RPC call
+                        // is made). A missing profile still fails a requested
+                        // signature check.
+                        let network = match resolve_sign_network(
+                            network.as_deref(),
+                            net.network_profile.as_deref(),
+                            net.network_passphrase.as_deref(),
+                        ) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                // The structural report is complete at
+                                // this point: print it in the requested
+                                // format (no signature section) so a
+                                // caller in JSON mode still gets output
+                                // to parse, mirroring the verification
+                                // error branch below.
+                                eprintln!("Error: {}", e);
+                                print_validation_report(&report, fmt);
+                                process::exit(1);
+                            }
+                        };
+                        match verify_signatures_for_envelope(
+                            env_data.trim(),
+                            &signers,
+                            &distinct_signers,
+                            &network,
+                        ) {
+                            Ok(v) => Some((v, network)),
+                            Err(e) => {
+                                // The envelope hash could not be computed: a
+                                // structural error, no signature section.
+                                eprintln!("Error: cannot verify signatures: {}", e);
+                                print_validation_report(&report, fmt);
+                                process::exit(1);
+                            }
+                        }
                     } else {
-                        println!("  Status: INVALID");
+                        None
+                    };
+
+                if fmt == OutputFormat::Json {
+                    let mut obj = serde_json::to_value(&report).unwrap();
+                    if let (Some((v, network)), Some(map)) =
+                        (verification.as_ref(), obj.as_object_mut())
+                    {
+                        map.insert(
+                            "signatures".into(),
+                            serde_json::to_value(&v.signers).unwrap(),
+                        );
+                        map.insert(
+                            "unmatched".into(),
+                            serde_json::to_value(&v.unmatched).unwrap(),
+                        );
+                        map.insert(
+                            "network".into(),
+                            serde_json::Value::String(network_display_name(network)),
+                        );
                     }
-                    if !report.errors.is_empty() {
-                        println!("  Errors:");
-                        for err in &report.errors {
-                            println!("    - {}", err.message());
-                        }
-                    }
-                    if !report.warnings.is_empty() {
-                        println!("  Warnings:");
-                        for warn in &report.warnings {
-                            println!("    - {:?}", warn);
-                        }
+                    println!("{}", serde_json::to_string(&obj).unwrap());
+                } else {
+                    print_validation_report(&report, fmt);
+                    if let Some((v, network)) = &verification {
+                        print_signature_verification(v, network);
                     }
                 }
 
-                if !report.valid {
+                let all_valid = verification
+                    .as_ref()
+                    .map(|(v, _)| v.signers.iter().all(|s| s.status == "VALID"))
+                    .unwrap_or(true);
+                if !report.valid || !all_valid {
                     process::exit(1);
                 }
             }
@@ -8153,6 +9795,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             SigningError::InvalidKeyLength(_)
                             | SigningError::InvalidSecretKey(_)
+                            | SigningError::InvalidPublicKey(_)
                             | SigningError::Sign(_) => "internal signing error".to_string(),
                         };
                         eprintln!("Error signing transaction: {}", msg);
@@ -8415,18 +10058,27 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 .into_iter()
                                 .collect();
                             let decoded = decode_event_topics(&spec, &topic_scvals, &data_scvals);
-                            serde_json::json!({
-                                "contract_id": ev.contract_id,
-                                "ledger": ev.ledger,
-                                "topics": ev.topics,
-                                "value": ev.value,
-                                "decoded": decoded.iter().map(|d| serde_json::json!({
-                                    "raw": d.raw,
-                                    "label": d.label,
-                                    "matched_type": d.matched_type,
-                                    "fields": d.fields
-                                })).collect::<Vec<_>>()
-                            })
+                            // Serialize the event itself so this path reports
+                            // exactly the fields the raw JSON path does
+                            // (including id/tx_hash when the RPC sent them),
+                            // then attach the ABI decoding alongside.
+                            let mut event_json =
+                                serde_json::to_value(ev).unwrap_or_else(|_| serde_json::json!({}));
+                            if let Some(obj) = event_json.as_object_mut() {
+                                obj.insert(
+                                    "decoded".to_string(),
+                                    serde_json::json!(decoded
+                                        .iter()
+                                        .map(|d| serde_json::json!({
+                                            "raw": d.raw,
+                                            "label": d.label,
+                                            "matched_type": d.matched_type,
+                                            "fields": d.fields
+                                        }))
+                                        .collect::<Vec<_>>()),
+                                );
+                            }
+                            event_json
                         })
                         .collect();
                     let json_str = serde_json::to_string(&decoded_events)?;
@@ -8504,8 +10156,39 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Account {
             address,
             format,
+            action,
             net,
         } => {
+            if let Some(AccountAction::Transactions {
+                address: tx_address,
+                start_ledger,
+                limit,
+                cursor,
+                max_matches,
+                max_pages,
+                format: tx_format,
+                net: tx_net,
+            }) = action
+            {
+                run_account_transactions(
+                    tx_address,
+                    start_ledger,
+                    limit,
+                    cursor,
+                    max_matches,
+                    max_pages,
+                    tx_format,
+                    tx_net,
+                )
+                .await;
+                return Ok(());
+            }
+            let Some(address) = address else {
+                eprintln!(
+                    "Missing account address. Usage: sdkt account <ADDRESS> or sdkt account transactions <ADDRESS>"
+                );
+                process::exit(2);
+            };
             let fmt = parse_format_str(&format);
             let client = resolve_rpc_client(
                 net.rpc_url.clone(),
@@ -8583,14 +10266,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     multiplier_override: None,
                 };
 
+                let mut fee_stats = None;
                 let (stroops, xlm) = if rpc {
                     let client = resolve_rpc_client(
                         net.rpc_url.clone(),
                         net.network_passphrase.clone(),
                         net.network_profile.clone(),
                     );
-                    match estimate_dynamic_fee(&client, fee_config).await {
-                        Ok(result) => result,
+                    match estimate_dynamic_fee_with_stats(&client, fee_config).await {
+                        Ok((stroops, xlm, stats)) => {
+                            fee_stats = Some(stats);
+                            (stroops, xlm)
+                        }
                         Err(e) => {
                             eprintln!("Error fetching RPC fee stats: {}", e);
                             std::process::exit(1);
@@ -8630,7 +10317,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 if fmt == OutputFormat::Json {
-                    println!("{{\"stroops\":{},\"xlm\":\"{}\"}}", stroops, xlm);
+                    match &fee_stats {
+                        Some(stats) => {
+                            let sample = |d: &sdkt_rpc::FeeDistribution| {
+                                serde_json::json!({
+                                    "transactionCount": d.transaction_count,
+                                    "ledgerCount": d.ledger_count,
+                                })
+                            };
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "stroops": stroops,
+                                    "xlm": xlm,
+                                    "sampleSize": {
+                                        "sorobanInclusionFee": sample(&stats.soroban_inclusion_fee),
+                                        "inclusionFee": sample(&stats.inclusion_fee),
+                                    },
+                                })
+                            );
+                        }
+                        None => {
+                            println!("{{\"stroops\":{},\"xlm\":\"{}\"}}", stroops, xlm);
+                        }
+                    }
                 } else {
                     println!("Fee Estimate ({}):", network_kind);
                     if rpc {
@@ -8638,6 +10348,23 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     println!("Stroops: {}", stroops);
                     println!("XLM: {}", xlm);
+                    if let Some(stats) = &fee_stats {
+                        for (name, d) in [
+                            ("sorobanInclusionFee", &stats.soroban_inclusion_fee),
+                            ("inclusionFee", &stats.inclusion_fee),
+                        ] {
+                            if d.transaction_count.is_some() || d.ledger_count.is_some() {
+                                let tx = d.transaction_count.as_deref().unwrap_or("unknown");
+                                let ledgers = d
+                                    .ledger_count
+                                    .map(|n| n.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                println!(
+                                    "Sample size ({name}): {tx} transactions over {ledgers} ledgers"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -8922,6 +10649,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             paths,
             format,
             list_rules,
+            explain,
             disable,
             rules,
             no_plugins,
@@ -8978,6 +10706,57 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 AuditFormat::Json => OutputFormat::Json,
                 _ => OutputFormat::Pretty,
             };
+
+            if let Some(rule_id) = explain.as_deref() {
+                // Same policy as `--list-rules`: SARIF describes findings in
+                // a run, not rule documentation — reject early so automation
+                // never receives unexpected plain text on stdout.
+                if audit_fmt == AuditFormat::Sarif {
+                    eprintln!(
+                        "Error: --format sarif is not supported with --explain. \
+                         Use --format json or --format pretty."
+                    );
+                    process::exit(1);
+                }
+                // Built-in rules only (issue #528): plugin rules keep the
+                // one-line `--list-rules` listing until their authors
+                // implement the explanation methods.
+                let rules = sdkt_audit::all_rules();
+                let Some(rule) = rules.iter().find(|r| r.id() == rule_id) else {
+                    let valid: Vec<&str> = rules.iter().map(|r| r.id()).collect();
+                    eprintln!(
+                        "Error: unknown audit rule '{rule_id}'. Valid rule ids: {}",
+                        valid.join(", ")
+                    );
+                    process::exit(1);
+                };
+                if fmt == OutputFormat::Json {
+                    let doc = serde_json::json!({
+                        "id": rule.id(),
+                        "severity": rule.severity().to_string(),
+                        "description": rule.description(),
+                        "flags": rule.flags(),
+                        "example_vulnerable": rule.example_vulnerable(),
+                        "example_fixed": rule.example_fixed(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&doc)?);
+                } else {
+                    println!("{} ({})", rule.id(), rule.severity());
+                    println!();
+                    println!("Description:");
+                    println!("  {}", rule.description());
+                    println!();
+                    println!("Flags:");
+                    println!("  {}", rule.flags());
+                    println!();
+                    println!("Example (vulnerable):");
+                    println!("{}", rule.example_vulnerable());
+                    println!();
+                    println!("Example (fixed):");
+                    println!("{}", rule.example_fixed());
+                }
+                return Ok(());
+            }
 
             if list_rules {
                 // SARIF is not meaningful for listing rules — reject early so
@@ -9171,9 +10950,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 && std::path::Path::new(&paths[0]).is_file();
             let multi_file = !single_file;
 
-            let multi_file_plugin_paths: Vec<(std::path::PathBuf, String)> = {
+            // Plugin selection also records every plugin skipped before the
+            // load loop (ABI mismatch in store metadata, missing artifact,
+            // unsupported format, missing build feature) so the audit report
+            // can list all skipped plugins with their reasons, not only the
+            // ones that reached the loader (issue #385).
+            type PluginSelection = (Vec<(std::path::PathBuf, String)>, Vec<(String, String)>);
+            let (multi_file_plugin_paths, pre_load_skipped_plugins): PluginSelection = {
                 #[allow(unused_mut)]
-                let mut paths_out = Vec::new();
+                let mut paths_out: Vec<(std::path::PathBuf, String)> = Vec::new();
+                let mut skipped_out: Vec<(String, String)> = Vec::new();
                 if rules.is_empty() {
                     if !no_plugins {
                         let installed = sdkt_audit::plugin_store::list();
@@ -9183,6 +10969,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Warning: skipping plugin '{}': ABI mismatch (plugin v{}.x, host v{}.x)",
                                     meta.id, meta.abi_major, sdkt_audit::plugin_abi::SDKT_AUDIT_ABI_MAJOR
                                 );
+                                skipped_out.push((
+                                    meta.id.clone(),
+                                    format!(
+                                        "ABI mismatch (plugin v{}.x, host v{}.x)",
+                                        meta.abi_major,
+                                        sdkt_audit::plugin_abi::SDKT_AUDIT_ABI_MAJOR
+                                    ),
+                                ));
                                 continue;
                             }
 
@@ -9192,6 +10986,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Warning: skipping plugin '{}': artifact not found",
                                     meta.id
                                 );
+                                skipped_out
+                                    .push((meta.id.clone(), "artifact not found".to_string()));
                                 continue;
                             };
 
@@ -9213,6 +11009,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                             "Warning: skipping native plugin '{}': build compiled without `plugins` feature",
                                             meta.id
                                         );
+                                        skipped_out.push((
+                                            meta.id.clone(),
+                                            "build compiled without `plugins` feature".to_string(),
+                                        ));
                                     }
                                 }
                                 "wasm" => {
@@ -9226,6 +11026,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                             "Warning: skipping WASM plugin '{}': build compiled without `wasm-plugins` feature",
                                             meta.id
                                         );
+                                        skipped_out.push((
+                                            meta.id.clone(),
+                                            "build compiled without `wasm-plugins` feature"
+                                                .to_string(),
+                                        ));
                                     }
                                 }
                                 _ => {
@@ -9233,6 +11038,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         "Warning: skipping plugin '{}': unsupported artifact format",
                                         meta.id
                                     );
+                                    skipped_out.push((
+                                        meta.id.clone(),
+                                        "unsupported artifact format".to_string(),
+                                    ));
                                 }
                             }
                         }
@@ -9247,6 +11056,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     meta.abi_major,
                                     sdkt_audit::plugin_abi::SDKT_AUDIT_ABI_MAJOR
                                 );
+                                skipped_out.push((
+                                    meta.id.clone(),
+                                    format!(
+                                        "ABI mismatch (plugin v{}.x, host v{}.x)",
+                                        meta.abi_major,
+                                        sdkt_audit::plugin_abi::SDKT_AUDIT_ABI_MAJOR
+                                    ),
+                                ));
                                 continue;
                             }
                         }
@@ -9260,6 +11077,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 "Warning: skipping rules '{}': a directory is not a loadable plugin artifact; pass a .so, .dylib, .dll, or .wasm artifact, or an installed plugin ID",
                                 path_r.display()
                             );
+                            skipped_out.push((
+                                path_r.display().to_string(),
+                                "a directory is not a loadable plugin artifact".to_string(),
+                            ));
                             continue;
                         }
 
@@ -9323,11 +11144,34 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Warning: skipping plugin '{}': unsupported artifact format",
                                     r
                                 );
+                                skipped_out
+                                    .push((r.clone(), "unsupported artifact format".to_string()));
                             }
                         }
                     }
                 }
-                paths_out
+                // The same artifact selected twice (repeated `--rules`, or an
+                // installed plugin id plus its artifact path) must load once:
+                // a second load would double-count it in the report even
+                // though the registry deduplicates its rule. Canonicalize so
+                // relative/absolute spellings of one file also collapse.
+                let mut seen_artifacts: Vec<(std::path::PathBuf, String)> = Vec::new();
+                paths_out.retain(|(path, id)| {
+                    let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    if let Some((_, first_id)) =
+                        seen_artifacts.iter().find(|(seen, _)| *seen == key)
+                    {
+                        eprintln!(
+                            "Warning: skipping duplicate plugin '{}': same artifact as '{}', which is already selected; the audit loads it once",
+                            id, first_id
+                        );
+                        false
+                    } else {
+                        seen_artifacts.push((key, id.clone()));
+                        true
+                    }
+                });
+                (paths_out, skipped_out)
             };
 
             let disabled_refs: Vec<&str> = disable.iter().map(String::as_str).collect();
@@ -9352,8 +11196,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             // Plugins that fail to load are skipped with a warning instead of
             // aborting the audit (issue #385). Recorded once per plugin id
             // with the load error so the report can name every skipped plugin.
+            // Seeded with the plugins already skipped during selection
+            // (store-metadata ABI mismatch, unsupported format, ...), which
+            // never reach the load loop below.
             #[allow(unused_mut)]
             let mut skipped_plugins: Vec<(String, String)> = Vec::new();
+            for (id, reason) in pre_load_skipped_plugins {
+                if !skipped_plugins.iter().any(|(seen, _)| *seen == id) {
+                    skipped_plugins.push((id, reason));
+                }
+            }
+            // Distinct plugins that loaded at least once, for the JSON and
+            // baseline reports (the pretty per-file header uses
+            // `loaded_plugins_per_file` instead).
+            #[allow(unused_mut)]
+            let mut loaded_plugin_ids: Vec<String> = Vec::new();
 
             for source_path in &source_paths {
                 // Plugins that load for this file. The increments live
@@ -9410,16 +11267,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 match result {
                                     Ok(()) => {
                                         file_loaded_plugins += 1;
+                                        if !loaded_plugin_ids.contains(plugin_id) {
+                                            loaded_plugin_ids.push(plugin_id.clone());
+                                        }
                                     }
                                     Err(e) => {
                                         if matches!(
                                             e,
                                             sdkt_audit::PluginLoadError::AbiMismatch { .. }
                                         ) {
-                                            eprintln!(
-                                                "Warning: skipping native plugin '{}': {}",
-                                                plugin_id, e
-                                            );
+                                            // Warn-and-continue exactly as
+                                            // before; the skip is now also
+                                            // counted in the report.
+                                            if !skipped_plugins
+                                                .iter()
+                                                .any(|(id, _)| id == plugin_id)
+                                            {
+                                                eprintln!(
+                                                    "Warning: skipping native plugin '{}': {}",
+                                                    plugin_id, e
+                                                );
+                                                skipped_plugins
+                                                    .push((plugin_id.clone(), e.to_string()));
+                                            }
                                             continue;
                                         }
                                         if !skipped_plugins.iter().any(|(id, _)| id == plugin_id) {
@@ -9458,16 +11328,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 match result {
                                     Ok(()) => {
                                         file_loaded_plugins += 1;
+                                        if !loaded_plugin_ids.contains(plugin_id) {
+                                            loaded_plugin_ids.push(plugin_id.clone());
+                                        }
                                     }
                                     Err(e) => {
                                         if matches!(
                                             e,
                                             sdkt_audit::WasmPluginLoadError::AbiMismatch { .. }
                                         ) {
-                                            eprintln!(
-                                                "Warning: skipping WASM plugin '{}': {}",
-                                                plugin_id, e
-                                            );
+                                            // Warn-and-continue exactly as
+                                            // before; the skip is now also
+                                            // counted in the report.
+                                            if !skipped_plugins
+                                                .iter()
+                                                .any(|(id, _)| id == plugin_id)
+                                            {
+                                                eprintln!(
+                                                    "Warning: skipping WASM plugin '{}': {}",
+                                                    plugin_id, e
+                                                );
+                                                skipped_plugins
+                                                    .push((plugin_id.clone(), e.to_string()));
+                                            }
                                             continue;
                                         }
                                         if !skipped_plugins.iter().any(|(id, _)| id == plugin_id) {
@@ -9493,10 +11376,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         _ => {
-                            eprintln!(
-                                "Warning: skipping plugin '{}': unsupported artifact format",
-                                plugin_id
-                            );
+                            if !skipped_plugins.iter().any(|(id, _)| id == plugin_id) {
+                                eprintln!(
+                                    "Warning: skipping plugin '{}': unsupported artifact format",
+                                    plugin_id
+                                );
+                                skipped_plugins.push((
+                                    plugin_id.clone(),
+                                    "unsupported artifact format".to_string(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -9702,11 +11591,35 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
+            // Machine-readable counterpart of the pretty `Rules loaded` /
+            // `Plugins skipped` lines (issue #385): JSON consumers must be
+            // able to tell that a plugin was skipped instead of reading a
+            // clean-looking report. Omitted entirely when no plugin was
+            // loaded or skipped, so zero-plugin JSON is unchanged.
+            let plugins_json: Option<serde_json::Value> =
+                if loaded_plugin_ids.is_empty() && skipped_plugins.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::json!({
+                        "loaded": loaded_plugin_ids.len(),
+                        "skipped": skipped_plugins
+                            .iter()
+                            .map(|(id, error)| serde_json::json!({
+                                "id": id,
+                                "error": error,
+                            }))
+                            .collect::<Vec<_>>(),
+                    }))
+                };
+
             if fmt == OutputFormat::Json {
                 if let Some(ref cmp) = baseline_comparison {
                     let mut out = serde_json::to_value(cmp)?;
                     out["findings"] = serde_json::to_value(&aggregate.findings)?;
                     out["spec_correlated"] = serde_json::Value::Bool(audit_spec.is_some());
+                    if let Some(plugins) = &plugins_json {
+                        out["plugins"] = plugins.clone();
+                    }
                     if multi_file {
                         let files: Vec<serde_json::Value> = per_file
                             .iter()
@@ -9726,6 +11639,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         files: Vec<serde_json::Value>,
                         summary: sdkt_audit::AuditSummary,
                         spec_correlated: bool,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        plugins: Option<serde_json::Value>,
                     }
 
                     let files = per_file
@@ -9744,14 +11659,41 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             files,
                             summary: aggregate.summary.clone(),
                             spec_correlated: audit_spec.is_some(),
+                            plugins: plugins_json.clone(),
                         })?
                     );
                 } else {
                     let mut report = serde_json::to_value(&aggregate)?;
                     report["spec_correlated"] = serde_json::Value::Bool(audit_spec.is_some());
+                    if let Some(plugins) = &plugins_json {
+                        report["plugins"] = plugins.clone();
+                    }
                     println!("{}", serde_json::to_string(&report)?);
                 }
             } else if let Some(ref cmp) = baseline_comparison {
+                if !loaded_plugin_ids.is_empty() || !skipped_plugins.is_empty() {
+                    println!(
+                        "Rules loaded: {} built-in, {} plugin{}",
+                        builtin_rule_count,
+                        loaded_plugin_ids.len(),
+                        if loaded_plugin_ids.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    );
+                }
+                if !skipped_plugins.is_empty() {
+                    println!(
+                        "Plugins skipped: {} ({})",
+                        skipped_plugins.len(),
+                        skipped_plugins
+                            .iter()
+                            .map(|(id, err)| format!("{}: {}", id, err))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    );
+                }
                 println!("Baseline: {} known findings", cmp.baseline_total);
                 println!("New findings: {}", cmp.new_findings.len());
                 for f in &cmp.new_findings {
@@ -10474,6 +12416,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             name,
             minimal,
             force,
+            template,
             format,
         } => {
             use sdkt_core::scaffold::{generate_project, ScaffoldConfig};
@@ -10483,6 +12426,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 name: name.clone(),
                 minimal,
                 force,
+                template,
             };
 
             match generate_project(&scaffold_cfg) {
@@ -10526,6 +12470,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             identity,
             arg,
             deny_breaking,
+            release_assurance,
+            preflight_audit,
+            preflight_fuzz_evidence,
             old_wasm,
             timeout,
             interval,
@@ -10625,9 +12572,58 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             sdkt_xdr::parse_scval_args(&parsed_args)
                 .map_err(|e| format!("Invalid constructor argument: {}", e))?;
 
+            // Run every supplied evidence file through the existing assurance
+            // engine. It accepts one file per report, so each must pass.
+            if release_assurance {
+                let client = SorobanRpcClient::from_config(&network_config);
+                let evidence: Vec<Option<&str>> = if preflight_fuzz_evidence.is_empty() {
+                    vec![None]
+                } else {
+                    preflight_fuzz_evidence
+                        .iter()
+                        .map(|s| Some(s.as_str()))
+                        .collect()
+                };
+                for path in evidence {
+                    let report = match run_release_assurance(
+                        &client,
+                        wasm.as_deref()
+                            .expect("--release-assurance requires --wasm"),
+                        old_wasm.as_deref(),
+                        &preflight_audit,
+                        &[],
+                        None,
+                        "preflight",
+                        path,
+                    )
+                    .await
+                    {
+                        Ok(report) => report,
+                        Err(error) => {
+                            eprintln!("Deployment aborted: release assurance error: {error}");
+                            process::exit(1);
+                        }
+                    };
+                    if fmt == OutputFormat::Json {
+                        eprint_release_assurance_pretty(&report);
+                    } else {
+                        print_release_assurance_pretty(&report);
+                    }
+                    if report.release_status == "FAIL" {
+                        eprintln!("Deployment aborted: release assurance failed.");
+                        process::exit(1);
+                    }
+                }
+            }
+
             // Read the new WASM before looking up the identity. This preserves
             // the fail-fast behavior for a missing or unreadable file on the
             // full-deploy path; create-only recovery does not need a file.
+            //
+            // Note (TOCTOU gap): The candidate WASM is read here for upload
+            // after having been checked by run_release_assurance above. If the file
+            // on disk is modified between assurance and upload, the deployed bytes
+            // may differ from the assessed bytes.
             let preloaded_wasm = wasm
                 .as_ref()
                 .map(|path| {
@@ -10935,6 +12931,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             function,
             args,
             args_json,
+            args_file,
+            batch,
             format,
             abi,
             abi_contract,
@@ -10952,20 +12950,57 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(e.into());
             }
 
-            let fmt = parse_format_str(&format);
+            // `--format` defaults to json in batch mode and pretty for a
+            // single call; an explicit value wins in both modes.
+            let fmt = match format.as_deref() {
+                Some(f) => parse_format_str(f),
+                None => {
+                    if batch.is_some() {
+                        OutputFormat::Json
+                    } else {
+                        OutputFormat::Pretty
+                    }
+                }
+            };
 
-            // Resolve network config
+            // Parse arguments up front (single-call mode) so a malformed
+            // --args-file fails before any network I/O (#509).
+            let parsed_args = if batch.is_none() {
+                Some(assemble_call_args(&args, &args_json, &args_file)?)
+            } else {
+                None
+            };
+
+            // Resolve network config and any @alias before batch dispatch so
+            // both batch and single-call paths resolve aliases before RPC I/O.
             let network_config = resolve_network_config(
                 net.rpc_url.clone(),
                 net.network_passphrase.clone(),
                 net.network_profile.clone(),
             )?;
+            let network_key = deployment_network_key(&net, &network_config.passphrase);
+            let resolved_contract = resolve_contract_ref(&contract_id, &network_key)?;
 
-            // Parse typed args into base64-encoded ScVal (reuse existing parser)
-            let mut parsed_args = parse_typed_args(&args, true)?;
-            for json in &args_json {
-                parsed_args.extend(sdkt_xdr::json_args_to_base64(json).map_err(|e| e.to_string())?);
+            // Batch mode: run every entry in FILE through the single-call
+            // simulation path. `--batch` is mutually exclusive with the
+            // positional FUNCTION and with --args / --args-json (enforced by
+            // clap), so `function` is None here.
+            if let Some(batch_path) = batch {
+                return run_call_batch(
+                    &resolved_contract.contract_id,
+                    resolved_contract.alias.as_deref(),
+                    &batch_path,
+                    fmt,
+                    abi.as_ref(),
+                    abi_contract.as_ref(),
+                    &net,
+                )
+                .await;
             }
+
+            let function = function.expect("FUNCTION is required unless --batch is given");
+
+            let parsed_args = parsed_args.expect("parsed above in single-call mode");
 
             // Read-only: use a zero-fake sequence + arbitrary fee + identity placeholder
             // This tx will NOT be signed or submitted — only simulated.
@@ -10973,7 +13008,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 source_account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into(),
                 sequence: 0,
                 fee: 0,
-                contract_id: contract_id.clone(),
+                contract_id: resolved_contract.contract_id.clone(),
                 function: function.clone(),
                 args: parsed_args,
                 memo: None,
@@ -11040,11 +13075,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     if fmt == OutputFormat::Json {
                         // Build JSON: always include raw result
                         let mut json_obj = serde_json::json!({
-                            "contract": contract_id,
+                            "contract": resolved_contract.contract_id,
                             "function": function,
                             "result": result_display,
                             "events": events_json,
                         });
+                        if let Some(alias) = &resolved_contract.alias {
+                            json_obj["alias"] = serde_json::json!(alias);
+                        }
 
                         // If ABI was used and decoding succeeded, include decoded info
                         if let Some(decoded) = &result_decoded {
@@ -11060,7 +13098,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("{}", serde_json::to_string(&json_obj)?);
                     } else {
                         // Pretty output
-                        println!("Contract:  {}", contract_id);
+                        println!(
+                            "Contract:  {}",
+                            format_contract_display(
+                                &resolved_contract.contract_id,
+                                resolved_contract.alias.as_deref()
+                            )
+                        );
                         println!("Function:  {}", function);
                         println!("Result:    {}", result_display);
 
@@ -11080,6 +13124,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             function,
             args,
             args_json,
+            args_file,
             identity,
             format,
             no_wait,
@@ -11102,6 +13147,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            // Parse arguments first so a malformed --args-file fails
+            // before any transaction is built or submitted (#509).
+            let parsed_args = assemble_call_args(&args, &args_json, &args_file)?;
+
             // 1. Resolve network (mutating operation → mainnet safety guard).
             let network_config = resolve_network_config(
                 net.rpc_url.clone(),
@@ -11115,6 +13164,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Error: {}", e);
                 process::exit(1);
             }
+            let network_key = deployment_network_key(&net, &network_config.passphrase);
+            let resolved_contract = resolve_contract_ref(&contract_id, &network_key)?;
             let network = match network_config.passphrase.as_str() {
                 "Public Global Stellar Network ; September 2015" => Network::Mainnet,
                 "Test SDF Future Network ; October 2022" => Network::Futurenet,
@@ -11139,18 +13190,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 })?;
             let signer = Ed25519Signer::from_seed(&signing_key.to_bytes());
 
-            // 3. Parse typed args (shared parser; strict — typos must not be
-            //    silently treated as pre-encoded ScVal on a state-changing path).
-            let mut parsed_args = parse_typed_args(&args, true)?;
-            for json in &args_json {
-                parsed_args.extend(sdkt_xdr::json_args_to_base64(json).map_err(|e| e.to_string())?);
-            }
+            // 3. Arguments were parsed (strict) before step 1 above.
 
             let params = InvokeTransactionParams {
                 source_account: identity_obj.public_key.clone(),
                 sequence: 0, // fetched by invoke_contract from the network
                 fee: 0,      // computed from simulation inside invoke_contract
-                contract_id: contract_id.clone(),
+                contract_id: resolved_contract.contract_id.clone(),
                 function: function.clone(),
                 args: parsed_args,
                 memo: None,
@@ -11170,20 +13216,27 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 match sdkt_rpc::build_invoke_envelope(&client, &params, &signer, network).await {
                     Ok(res) => {
                         if fmt == OutputFormat::Json {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "envelopeXdr": res.envelope_xdr,
-                                    "fee": res.fee,
-                                    "sequence": res.sequence,
-                                    "contractId": res.contract_id,
-                                    "function": res.function,
-                                    "submitted": false,
-                                })
-                            );
+                            let mut json_obj = serde_json::json!({
+                                "envelopeXdr": res.envelope_xdr,
+                                "fee": res.fee,
+                                "sequence": res.sequence,
+                                "contractId": res.contract_id,
+                                "function": res.function,
+                                "submitted": false,
+                            });
+                            if let Some(alias) = &resolved_contract.alias {
+                                json_obj["alias"] = serde_json::json!(alias);
+                            }
+                            println!("{}", json_obj);
                         } else {
                             println!("Transaction Envelope (NOT submitted):");
-                            println!("  Contract: {}", res.contract_id);
+                            println!(
+                                "  Contract: {}",
+                                format_contract_display(
+                                    &res.contract_id,
+                                    resolved_contract.alias.as_deref()
+                                )
+                            );
                             println!("  Function: {}", res.function);
                             println!("  Fee:      {} stroops", res.fee);
                             println!("  Sequence: {}", res.sequence);
@@ -11217,10 +13270,19 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         if !res.events.is_empty() {
                             json["events"] = serde_json::json!(res.events);
                         }
+                        if let Some(alias) = &resolved_contract.alias {
+                            json["alias"] = serde_json::json!(alias);
+                        }
                         println!("{}", json);
                     } else {
                         println!("Invocation Result:");
-                        println!("  Contract: {}", res.contract_id);
+                        println!(
+                            "  Contract: {}",
+                            format_contract_display(
+                                &res.contract_id,
+                                resolved_contract.alias.as_deref()
+                            )
+                        );
                         println!("  Function: {}", res.function);
                         println!("  Hash:     {}", res.hash);
                         println!("  Status:   {}", res.status);
@@ -11400,6 +13462,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
+        Commands::Config { action } => match action {
+            ConfigCommand::Validate { format } => {
+                let fmt = parse_format_str(&format);
+                run_config_validate(fmt);
+            }
+        },
         Commands::Package { action } => match action {
             PackageCommand::Validate { format } => {
                 let fmt = parse_format_str(&format);
@@ -11466,8 +13534,42 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|_| std::path::PathBuf::from(".sdkt-cache"));
                 let fetcher = sdkt_core::fetch::GitFetcher::new(cache);
 
+                // A present-but-unparseable sdkt.lock must never be silently
+                // replaced with an empty one: that would wipe the contract
+                // entries and deploy order it holds (#316). Refuse before
+                // fetching anything, leaving the file byte-identical. This
+                // matches `sdkt lock show`, which already reports the same
+                // file as a parse error (the lock-verify inconsistency was
+                // related, separate work, fixed under #317).
+                let existing_lock = if base.join(sdkt_core::lock::LOCK_FILE_NAME).exists() {
+                    match sdkt_core::lock::read_lock(base) {
+                        Ok(lock) => Some(lock),
+                        Err(e) => {
+                            eprintln!(
+                                "Error: refusing to fetch: existing {} could not be parsed ({e}); \
+                                 fix or remove it first — it has not been modified.",
+                                sdkt_core::lock::LOCK_FILE_NAME
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 if config.dependencies.is_empty() {
-                    if fmt != OutputFormat::Json {
+                    if fmt == OutputFormat::Json {
+                        // Same shape as the non-empty success path, so a
+                        // successful `--format json` call always prints a
+                        // parseable JSON document (#318).
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "fetched": Vec::<serde_json::Value>::new()
+                            }))
+                            .unwrap()
+                        );
+                    } else {
                         println!("No dependencies to fetch.");
                     }
                     return Ok(());
@@ -11497,7 +13599,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 // one already exists; otherwise we generate a fresh lock.
                 {
                     use sdkt_core::lock::LockFile;
-                    let mut lock = sdkt_core::lock::read_lock(base).unwrap_or_else(|_| LockFile {
+                    // Reuse the lock parsed (and validated) above so its
+                    // contracts/deploy_order survive; only a genuinely
+                    // absent lock starts empty.
+                    let mut lock = existing_lock.unwrap_or_else(|| LockFile {
                         version: sdkt_core::lock::LOCK_VERSION,
                         deploy_order: vec![],
                         contracts: vec![],
@@ -11926,7 +14031,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Next steps: sdkt build, then sdkt project deploy");
                 }
             }
-            ProjectCommand::Status { format } => {
+            ProjectCommand::Status { format, verify } => {
                 let fmt = parse_format_str(&format);
                 let network_config = match resolve_network_config(
                     net.rpc_url.clone(),
@@ -11963,48 +14068,470 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect();
                 deployments.sort_by_key(|(alias, _)| *alias);
 
-                if fmt == OutputFormat::Json {
-                    let deployments: Vec<_> = deployments
-                        .into_iter()
-                        .map(|(alias, record)| {
-                            serde_json::json!({
-                                "alias": alias,
-                                "contract_id": record.contract_id,
-                                "wasm_hash": record.wasm_hash,
-                                "network": record.network,
-                                "timestamp": record.timestamp,
-                                "salt": record.salt,
+                if !verify {
+                    if fmt == OutputFormat::Json {
+                        let deployments: Vec<_> = deployments
+                            .into_iter()
+                            .map(|(alias, record)| {
+                                serde_json::json!({
+                                    "alias": alias,
+                                    "contract_id": record.contract_id,
+                                    "wasm_hash": record.wasm_hash,
+                                    "network": record.network,
+                                    "timestamp": record.timestamp,
+                                    "salt": record.salt,
+                                })
                             })
-                        })
-                        .collect();
-                    let status = if deployments.is_empty() {
-                        "no_deployments"
+                            .collect();
+                        let status = if deployments.is_empty() {
+                            "no_deployments"
+                        } else {
+                            "deployed"
+                        };
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "status": status,
+                                "network": network_key,
+                                "deployments": deployments,
+                            }))
+                            .unwrap()
+                        );
+                    } else if deployments.is_empty() {
+                        println!("No deployments recorded for network '{}'.", network_key);
                     } else {
-                        "deployed"
-                    };
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "status": status,
-                            "network": network_key,
-                            "deployments": deployments,
-                        }))
-                        .unwrap()
-                    );
-                } else if deployments.is_empty() {
-                    println!("No deployments recorded for network '{}'.", network_key);
-                } else {
-                    println!("Project deployment status (network: {}):", network_key);
-                    for (alias, record) in deployments {
-                        println!("  {}", alias);
-                        println!("    Contract ID: {}", record.contract_id);
-                        println!("    WASM hash:   {}", record.wasm_hash);
-                        println!("    Recorded network: {}", record.network);
-                        println!("    Timestamp:  {}", record.timestamp);
-                        if let Some(salt) = &record.salt {
-                            println!("    Salt:       {}", salt);
+                        println!("Project deployment status (network: {}):", network_key);
+                        for (alias, record) in deployments {
+                            println!("  {}", alias);
+                            println!("    Contract ID: {}", record.contract_id);
+                            println!("    WASM hash:   {}", record.wasm_hash);
+                            println!("    Recorded network: {}", record.network);
+                            println!("    Timestamp:  {}", record.timestamp);
+                            if let Some(salt) = &record.salt {
+                                println!("    Salt:       {}", salt);
+                            }
                         }
                     }
+                } else if deployments.is_empty() {
+                    if fmt == OutputFormat::Json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "status": "no_deployments",
+                                "network": network_key,
+                                "deployments": [],
+                                "summary": {
+                                    "match": 0,
+                                    "drift": 0,
+                                    "missing": 0,
+                                    "error": 0,
+                                }
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!("No deployments recorded for network '{}'.", network_key);
+                    }
+                } else {
+                    let client = SorobanRpcClient::from_config(&network_config);
+                    let mut match_count = 0usize;
+                    let mut drift_count = 0usize;
+                    let mut missing_count = 0usize;
+                    let mut error_count = 0usize;
+
+                    struct VerifiedStatusEntry<'a> {
+                        alias: &'a str,
+                        record: &'a sdkt_core::deployment::DeploymentRecord,
+                        status: &'static str,
+                        on_chain_hash: Option<String>,
+                        error: Option<String>,
+                    }
+
+                    let mut verified_entries = Vec::with_capacity(deployments.len());
+
+                    for (alias, record) in &deployments {
+                        match sdkt_rpc::probe_deployed_executable(&client, &record.contract_id)
+                            .await
+                        {
+                            Ok(probe) => {
+                                if !probe.instance_found {
+                                    missing_count += 1;
+                                    verified_entries.push(VerifiedStatusEntry {
+                                        alias,
+                                        record,
+                                        status: "MISSING",
+                                        on_chain_hash: None,
+                                        error: None,
+                                    });
+                                } else if let Some(live_hash) = probe.wasm_hash {
+                                    if live_hash.eq_ignore_ascii_case(&record.wasm_hash) {
+                                        match_count += 1;
+                                        verified_entries.push(VerifiedStatusEntry {
+                                            alias,
+                                            record,
+                                            status: "MATCH",
+                                            on_chain_hash: Some(live_hash),
+                                            error: None,
+                                        });
+                                    } else {
+                                        drift_count += 1;
+                                        verified_entries.push(VerifiedStatusEntry {
+                                            alias,
+                                            record,
+                                            status: "DRIFT",
+                                            on_chain_hash: Some(live_hash),
+                                            error: None,
+                                        });
+                                    }
+                                } else {
+                                    error_count += 1;
+                                    let err_msg = probe
+                                        .resolve_error
+                                        .or(probe.decode_error)
+                                        .or(probe.error)
+                                        .unwrap_or_else(|| {
+                                            "contract instance has no WASM hash (e.g. StellarAsset)"
+                                                .to_string()
+                                        });
+                                    verified_entries.push(VerifiedStatusEntry {
+                                        alias,
+                                        record,
+                                        status: "ERROR",
+                                        on_chain_hash: None,
+                                        error: Some(err_msg),
+                                    });
+                                }
+                            }
+                            Err(sdkt_rpc::RpcError::ContractNotFound) => {
+                                missing_count += 1;
+                                verified_entries.push(VerifiedStatusEntry {
+                                    alias,
+                                    record,
+                                    status: "MISSING",
+                                    on_chain_hash: None,
+                                    error: None,
+                                });
+                            }
+                            Err(e) => {
+                                error_count += 1;
+                                verified_entries.push(VerifiedStatusEntry {
+                                    alias,
+                                    record,
+                                    status: "ERROR",
+                                    on_chain_hash: None,
+                                    error: Some(e.to_string()),
+                                });
+                            }
+                        }
+                    }
+
+                    if fmt == OutputFormat::Json {
+                        let json_deployments: Vec<_> = verified_entries
+                            .iter()
+                            .map(|entry| {
+                                let mut obj = serde_json::json!({
+                                    "alias": entry.alias,
+                                    "contract_id": entry.record.contract_id,
+                                    "wasm_hash": entry.record.wasm_hash,
+                                    "network": entry.record.network,
+                                    "timestamp": entry.record.timestamp,
+                                    "salt": entry.record.salt,
+                                    "status": entry.status,
+                                    "on_chain_wasm_hash": entry.on_chain_hash,
+                                });
+                                if let Some(err) = &entry.error {
+                                    obj["error"] = serde_json::json!(err);
+                                }
+                                obj
+                            })
+                            .collect();
+
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "status": "deployed",
+                                "network": network_key,
+                                "deployments": json_deployments,
+                                "summary": {
+                                    "match": match_count,
+                                    "drift": drift_count,
+                                    "missing": missing_count,
+                                    "error": error_count,
+                                }
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        for entry in &verified_entries {
+                            match entry.status {
+                                "MATCH" => {
+                                    println!("{}: MATCH", entry.alias);
+                                }
+                                "DRIFT" => {
+                                    let on_chain = entry.on_chain_hash.as_deref().unwrap_or("");
+                                    println!(
+                                        "{}: DRIFT (recorded: {}, on-chain: {})",
+                                        entry.alias, entry.record.wasm_hash, on_chain
+                                    );
+                                }
+                                "MISSING" => {
+                                    println!("{}: MISSING", entry.alias);
+                                }
+                                "ERROR" => {
+                                    if let Some(err) = &entry.error {
+                                        let clean_err = err.replace('\n', " ");
+                                        println!("{}: ERROR ({})", entry.alias, clean_err);
+                                    } else {
+                                        println!("{}: ERROR", entry.alias);
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+
+                    if drift_count > 0 || missing_count > 0 || error_count > 0 {
+                        process::exit(1);
+                    }
+                }
+            }
+            ProjectCommand::Health { fail_on, format } => {
+                let fmt = parse_format_str(&format);
+
+                let threshold = match fail_on.to_lowercase().replace('-', "_").as_str() {
+                    "critical" => HealthFailOn::Critical,
+                    "at_risk" => HealthFailOn::AtRisk,
+                    other => {
+                        eprintln!(
+                            "Error: invalid --fail-on value '{}'. Use 'at_risk' or 'critical'.",
+                            other
+                        );
+                        process::exit(2);
+                    }
+                };
+
+                let network_config = match resolve_network_config(
+                    net.rpc_url.clone(),
+                    net.network_passphrase.clone(),
+                    net.network_profile.clone(),
+                ) {
+                    Ok(config) => config,
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        process::exit(1);
+                    }
+                };
+                let network_key = sdkt_core::deployment::network_key(
+                    if net.network_passphrase.is_some() {
+                        None
+                    } else {
+                        net.network_profile.as_deref()
+                    },
+                    &network_config.passphrase,
+                );
+                let record_path = Path::new(sdkt_core::deployment::DEPLOYMENT_RECORD_FILE);
+                let record_file =
+                    match sdkt_core::deployment::DeploymentRecordFile::read(record_path) {
+                        Ok(file) => file,
+                        Err(e) => {
+                            eprintln!("Error: {}", e);
+                            process::exit(1);
+                        }
+                    };
+                let mut deployments: Vec<_> = record_file
+                    .records_for(&network_key)
+                    .into_iter()
+                    .flat_map(|records| records.iter())
+                    .collect();
+                deployments.sort_by_key(|(alias, _)| *alias);
+
+                if deployments.is_empty() {
+                    if fmt == OutputFormat::Json {
+                        let empty_rollup = serde_json::json!({
+                            "network": network_key,
+                            "summary": {
+                                "healthy": 0,
+                                "at_risk": 0,
+                                "critical": 0,
+                                "not_found": 0,
+                                "error": 0,
+                                "total": 0,
+                            },
+                            "contracts": [],
+                            "deployments": [],
+                            "reports": [],
+                        });
+                        println!("{}", serde_json::to_string(&empty_rollup).unwrap());
+                    } else {
+                        println!("No deployments recorded for network '{}'.", network_key);
+                    }
+                    return Ok(());
+                }
+
+                let client = SorobanRpcClient::from_config(&network_config);
+
+                let mut items = Vec::with_capacity(deployments.len());
+                let mut healthy_count = 0;
+                let mut at_risk_count = 0;
+                let mut critical_count = 0;
+                let mut not_found_count = 0;
+                let mut error_count = 0;
+
+                for (alias, record) in &deployments {
+                    match contract_health(&client, &record.contract_id, None, &network_key).await {
+                        Ok(report) => {
+                            let h = report.health.clone();
+                            match h.as_str() {
+                                "critical" => critical_count += 1,
+                                "at_risk" => at_risk_count += 1,
+                                "healthy" => healthy_count += 1,
+                                _ => {}
+                            }
+                            let min_ttl = report.storage.ttl.as_ref().map(|t| t.minimum_ttl);
+                            let expiring = report
+                                .storage
+                                .ttl
+                                .as_ref()
+                                .map(|t| t.expiring_entries_count);
+                            let short_hash = format_short_hash(&report.on_chain_wasm_hash);
+
+                            items.push(ProjectHealthRow {
+                                alias: (*alias).clone(),
+                                contract_id: record.contract_id.clone(),
+                                network: network_key.clone(),
+                                health: h.clone(),
+                                verdict: h,
+                                verified: report.verified,
+                                minimum_ttl: min_ttl,
+                                expiring_entries_count: expiring,
+                                on_chain_wasm_hash: Some(report.on_chain_wasm_hash.clone()),
+                                short_wasm_hash: Some(short_hash),
+                                storage: Some(report.storage.clone()),
+                                reasons: report.reasons.clone(),
+                                report: Some(report),
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            let is_not_found =
+                                e.contains("not found on") || e.contains("Contract not found");
+                            let verdict = if is_not_found {
+                                not_found_count += 1;
+                                "not_found".to_string()
+                            } else {
+                                error_count += 1;
+                                "error".to_string()
+                            };
+
+                            items.push(ProjectHealthRow {
+                                alias: (*alias).clone(),
+                                contract_id: record.contract_id.clone(),
+                                network: network_key.clone(),
+                                health: verdict.clone(),
+                                verdict,
+                                verified: None,
+                                minimum_ttl: None,
+                                expiring_entries_count: None,
+                                on_chain_wasm_hash: None,
+                                short_wasm_hash: None,
+                                storage: None,
+                                reasons: vec![],
+                                report: None,
+                                error: Some(e),
+                            });
+                        }
+                    }
+                }
+
+                sort_project_health_rows(&mut items);
+
+                if fmt == OutputFormat::Json {
+                    let rollup = serde_json::json!({
+                        "network": network_key,
+                        "summary": {
+                            "healthy": healthy_count,
+                            "at_risk": at_risk_count,
+                            "critical": critical_count,
+                            "not_found": not_found_count,
+                            "error": error_count,
+                            "total": items.len(),
+                        },
+                        "contracts": items,
+                        "deployments": items,
+                        "reports": items,
+                    });
+                    println!("{}", serde_json::to_string(&rollup).unwrap());
+                } else {
+                    println!("Project health rollup (network: {}):", network_key);
+                    let w_alias = items
+                        .iter()
+                        .map(|r| r.alias.len())
+                        .max()
+                        .unwrap_or(5)
+                        .max(5);
+                    let w_contract_id = items
+                        .iter()
+                        .map(|r| r.contract_id.len())
+                        .max()
+                        .unwrap_or(11)
+                        .max(11);
+                    let w_health = items
+                        .iter()
+                        .map(|r| r.health.len())
+                        .max()
+                        .unwrap_or(6)
+                        .max(6);
+                    let w_min_ttl = items
+                        .iter()
+                        .map(|r| r.minimum_ttl.map(|v| v.to_string().len()).unwrap_or(1))
+                        .max()
+                        .unwrap_or(7)
+                        .max(7);
+                    let w_expiring = items
+                        .iter()
+                        .map(|r| {
+                            r.expiring_entries_count
+                                .map(|v| v.to_string().len())
+                                .unwrap_or(1)
+                        })
+                        .max()
+                        .unwrap_or(8)
+                        .max(8);
+                    let w_wasm_hash = items
+                        .iter()
+                        .map(|r| r.short_wasm_hash.as_ref().map(|s| s.len()).unwrap_or(1))
+                        .max()
+                        .unwrap_or(9)
+                        .max(9);
+
+                    println!(
+                        "{:<w_alias$}  {:<w_contract_id$}  {:<w_health$}  {:>w_min_ttl$}  {:>w_expiring$}  {:<w_wasm_hash$}",
+                        "ALIAS", "CONTRACT ID", "HEALTH", "MIN TTL", "EXPIRING", "WASM HASH"
+                    );
+                    for item in &items {
+                        let min_ttl_str = item
+                            .minimum_ttl
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        let expiring_str = item
+                            .expiring_entries_count
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        let short_hash_str = item.short_wasm_hash.as_deref().unwrap_or("-");
+                        println!(
+                            "{:<w_alias$}  {:<w_contract_id$}  {:<w_health$}  {:>w_min_ttl$}  {:>w_expiring$}  {:<w_wasm_hash$}",
+                            item.alias,
+                            item.contract_id,
+                            item.health,
+                            min_ttl_str,
+                            expiring_str,
+                            short_hash_str
+                        );
+                    }
+                }
+
+                if evaluate_health_rollup_failure(&items, threshold) {
+                    process::exit(1);
                 }
             }
             ProjectCommand::Deploy {
@@ -12015,6 +14542,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 timeout,
                 interval,
                 no_verify,
+                release_assurance,
                 format,
             } => {
                 let fmt = parse_format_str(&format);
@@ -12172,11 +14700,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             &network_config.passphrase,
                         );
 
+                        // Partition contracts after --skip-deployed filtering so
+                        // --release-assurance preflights every deploying contract
+                        // before any upload begins (#545).
+                        let mut deploying = Vec::new();
                         for contract in resolved {
-                            // --skip-deployed: honor the record only when the
-                            // recorded contract still exists on-chain. A record
-                            // file entry alone does not skip — the ledger is the
-                            // source of truth.
                             if skip_deployed {
                                 if let Some(record) =
                                     record_file.record_for(&network_key, &contract.alias)
@@ -12218,6 +14746,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                 }
+                            }
+                            deploying.push(contract);
+                        }
+
+                        if failure.is_none() && release_assurance {
+                            if let Err(preflight_err) = preflight_project_release_assurance(
+                                &client,
+                                &deploying,
+                                &record_file,
+                                &network_key,
+                                &network_name,
+                                fmt,
+                            )
+                            .await
+                            {
+                                eprintln!("Error: {preflight_err}");
+                                process::exit(1);
+                            }
+                        }
+
+                        for contract in deploying {
+                            if failure.is_some() {
+                                break;
                             }
 
                             if fmt != OutputFormat::Json {
@@ -12940,6 +15491,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Fuzz(action) => match action {
             FuzzAction::Campaign {
                 wasm,
+                config,
                 seed,
                 cases,
                 function,
@@ -12949,21 +15501,28 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 expect_error,
                 sequence_length,
                 sequence_every,
+                resource_limit_is_finding,
+                budget_capped,
                 replay,
+                dry_run,
                 format,
             } => {
                 match commands::fuzz::run(
-                    &wasm,
+                    wasm,
+                    config,
                     seed,
                     cases,
                     function,
                     artifact_dir,
-                    &auth,
+                    auth,
                     expect_success,
                     expect_error,
                     sequence_length,
                     sequence_every,
+                    resource_limit_is_finding,
+                    budget_capped,
                     replay,
+                    dry_run,
                     &format,
                 ) {
                     // Findings exist → exit 1 (the only exit code that means
@@ -12977,16 +15536,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            FuzzAction::Replay { artifact, wasm } => {
-                match commands::fuzz::run_replay(&artifact, &wasm, "pretty") {
-                    Ok(true) => {}
-                    Ok(false) => process::exit(1),
-                    Err(e) => {
-                        eprintln!("Error: {e}");
-                        process::exit(2);
-                    }
+            FuzzAction::Replay {
+                artifact,
+                wasm,
+                format,
+            } => match commands::fuzz::run_replay(&artifact, &wasm, &format) {
+                Ok(true) => {}
+                Ok(false) => process::exit(1),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(2);
                 }
-            }
+            },
             FuzzAction::Compare {
                 baseline,
                 new,
@@ -13016,10 +15577,32 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Generate(action) => match action {
             GenerateAction::Client {
                 wasm,
+                contract,
+                network,
                 output,
                 skip_unsupported,
+                net,
             } => {
-                if let Err(e) = run_generate_client(&wasm, output.as_deref(), skip_unsupported) {
+                let res = match (wasm.as_deref(), contract.as_deref()) {
+                    (Some(wasm_path), None) => {
+                        run_generate_client(wasm_path, output.as_deref(), skip_unsupported)
+                    }
+                    (None, Some(contract_id)) => {
+                        run_generate_client_from_contract(
+                            contract_id,
+                            network.as_deref(),
+                            &net,
+                            output.as_deref(),
+                            skip_unsupported,
+                        )
+                        .await
+                    }
+                    _ => Err(
+                        "specify either a local <WASM> path or --contract <CONTRACT_ID>"
+                            .to_string(),
+                    ),
+                };
+                if let Err(e) = res {
                     eprintln!("Error: {e}");
                     process::exit(1);
                 }
@@ -13271,7 +15854,41 @@ fn run_generate_client(
     skip_unsupported: bool,
 ) -> Result<(), String> {
     let bytes = fs::read(wasm_path).map_err(|e| format!("cannot read WASM '{wasm_path}': {e}"))?;
-    let spec = parse_contract_spec(&bytes).map_err(|e| format!("{wasm_path}: {e}"))?;
+    generate_client_from_wasm_bytes(&bytes, wasm_path, output, skip_unsupported)
+}
+
+/// Execute `sdkt generate client --contract <CONTRACT_ID>`: fetch the deployed
+/// contract's WASM via `inspect_contract` -> `get_wasm_bytecode` (read-only),
+/// then run the exact same spec-parse and client-generation pipeline.
+async fn run_generate_client_from_contract(
+    contract_id: &str,
+    network: Option<&str>,
+    net: &NetworkArgs,
+    output: Option<&str>,
+    skip_unsupported: bool,
+) -> Result<(), String> {
+    let target = resolve_target_network(network, net)?;
+    let inspection = inspect_contract(&target.client, contract_id)
+        .await
+        .map_err(|e| format!("cannot inspect contract '{contract_id}': {e}"))?;
+    let bytes = get_wasm_bytecode(&target.client, &inspection.wasm_hash)
+        .await
+        .map_err(|e| {
+            format!(
+                "cannot fetch WASM for contract '{contract_id}' (wasm_hash {}): {e}",
+                inspection.wasm_hash
+            )
+        })?;
+    generate_client_from_wasm_bytes(&bytes, contract_id, output, skip_unsupported)
+}
+
+fn generate_client_from_wasm_bytes(
+    bytes: &[u8],
+    source_label: &str,
+    output: Option<&str>,
+    skip_unsupported: bool,
+) -> Result<(), String> {
+    let spec = parse_contract_spec(bytes).map_err(|e| format!("{source_label}: {e}"))?;
     let options = sdkt_wasm::GenerateOptions { skip_unsupported };
     let code =
         sdkt_wasm::generate_client_with_options(&spec, &options).map_err(|e| e.to_string())?;
@@ -14299,5 +16916,254 @@ mod diff_contract_tests {
             }
             _ => panic!("expected `diff`"),
         }
+    }
+
+    #[test]
+    fn evaluate_network_fit_covers_fits_exact_exceeds_and_unavailable() {
+        // Fits within limit -> Pass
+        let fits = evaluate_network_fit(Some(1024), Some(65536), None);
+        assert_eq!(fits.check.status, RaStatus::Pass);
+        assert_eq!(fits.candidate_size_bytes, Some(1024));
+        assert_eq!(fits.max_contract_size_bytes, Some(65536));
+
+        // Exactly at limit -> Pass (inclusive)
+        let exact = evaluate_network_fit(Some(65536), Some(65536), None);
+        assert_eq!(exact.check.status, RaStatus::Pass);
+
+        // Exceeds limit -> Fail naming both byte counts
+        let exceeds = evaluate_network_fit(Some(70000), Some(65536), None);
+        assert_eq!(exceeds.check.status, RaStatus::Fail);
+        assert!(exceeds.check.detail.contains("70000"));
+        assert!(exceeds.check.detail.contains("65536"));
+
+        // Unavailable limit -> Skipped (never assumed 0 or Pass)
+        let unavailable = evaluate_network_fit(Some(1024), None, Some("connection refused"));
+        assert_eq!(unavailable.check.status, RaStatus::Skipped);
+        assert!(unavailable.check.detail.contains("connection refused"));
+        assert_eq!(unavailable.max_contract_size_bytes, None);
+    }
+}
+
+#[cfg(test)]
+mod project_health_tests {
+    use super::*;
+
+    fn dummy_row(alias: &str, health: &str) -> ProjectHealthRow {
+        ProjectHealthRow {
+            alias: alias.to_string(),
+            contract_id: format!("C_{}", alias),
+            network: "testnet".to_string(),
+            health: health.to_string(),
+            verdict: health.to_string(),
+            verified: None,
+            minimum_ttl: Some(100),
+            expiring_entries_count: Some(0),
+            on_chain_wasm_hash: Some("1234567890abcdef1234567890abcdef".to_string()),
+            short_wasm_hash: Some("1234567890ab".to_string()),
+            storage: None,
+            reasons: vec![],
+            report: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn project_health_cli_defaults() {
+        let cli = Cli::try_parse_from(["sdkt", "project", "health"]).expect("args parse");
+        match cli.command {
+            Commands::Project {
+                action: ProjectCommand::Health { fail_on, format },
+                ..
+            } => {
+                assert_eq!(fail_on, "critical");
+                assert_eq!(format, "pretty");
+            }
+            _ => panic!("expected `project health`"),
+        }
+    }
+
+    #[test]
+    fn project_health_cli_flags() {
+        let cli = Cli::try_parse_from([
+            "sdkt",
+            "project",
+            "health",
+            "--fail-on",
+            "at_risk",
+            "--format",
+            "json",
+        ])
+        .expect("args parse");
+        match cli.command {
+            Commands::Project {
+                action: ProjectCommand::Health { fail_on, format },
+                ..
+            } => {
+                assert_eq!(fail_on, "at_risk");
+                assert_eq!(format, "json");
+            }
+            _ => panic!("expected `project health`"),
+        }
+    }
+
+    #[test]
+    fn rollup_ordering_critical_before_at_risk_before_healthy() {
+        let mut items = vec![
+            dummy_row("c_healthy", "healthy"),
+            dummy_row("b_at_risk", "at_risk"),
+            dummy_row("e_error", "error"),
+            dummy_row("a_critical", "critical"),
+            dummy_row("d_not_found", "not_found"),
+        ];
+
+        sort_project_health_rows(&mut items);
+
+        let verdicts: Vec<&str> = items.iter().map(|r| r.health.as_str()).collect();
+        assert_eq!(
+            verdicts,
+            vec!["critical", "not_found", "error", "at_risk", "healthy"],
+            "critical and not_found must come first, then at_risk, then healthy"
+        );
+    }
+
+    #[test]
+    fn rollup_ordering_ties_broken_by_alias() {
+        let mut items = vec![
+            dummy_row("zeta", "critical"),
+            dummy_row("alpha", "critical"),
+            dummy_row("beta", "at_risk"),
+        ];
+
+        sort_project_health_rows(&mut items);
+
+        let aliases: Vec<&str> = items.iter().map(|r| r.alias.as_str()).collect();
+        assert_eq!(aliases, vec!["alpha", "zeta", "beta"]);
+    }
+
+    #[test]
+    fn health_failure_gate_critical_threshold() {
+        let healthy = vec![dummy_row("a", "healthy"), dummy_row("b", "healthy")];
+        assert!(!evaluate_health_rollup_failure(
+            &healthy,
+            HealthFailOn::Critical
+        ));
+
+        let at_risk = vec![dummy_row("a", "healthy"), dummy_row("b", "at_risk")];
+        assert!(!evaluate_health_rollup_failure(
+            &at_risk,
+            HealthFailOn::Critical
+        ));
+
+        let critical = vec![dummy_row("a", "critical"), dummy_row("b", "healthy")];
+        assert!(evaluate_health_rollup_failure(
+            &critical,
+            HealthFailOn::Critical
+        ));
+
+        let not_found = vec![dummy_row("a", "not_found"), dummy_row("b", "healthy")];
+        assert!(evaluate_health_rollup_failure(
+            &not_found,
+            HealthFailOn::Critical
+        ));
+
+        let error = vec![dummy_row("a", "error"), dummy_row("b", "healthy")];
+        assert!(evaluate_health_rollup_failure(
+            &error,
+            HealthFailOn::Critical
+        ));
+    }
+
+    #[test]
+    fn health_failure_gate_at_risk_threshold() {
+        let healthy = vec![dummy_row("a", "healthy")];
+        assert!(!evaluate_health_rollup_failure(
+            &healthy,
+            HealthFailOn::AtRisk
+        ));
+
+        let at_risk = vec![dummy_row("a", "at_risk")];
+        assert!(evaluate_health_rollup_failure(
+            &at_risk,
+            HealthFailOn::AtRisk
+        ));
+
+        let critical = vec![dummy_row("a", "critical")];
+        assert!(evaluate_health_rollup_failure(
+            &critical,
+            HealthFailOn::AtRisk
+        ));
+
+        let not_found = vec![dummy_row("a", "not_found")];
+        assert!(evaluate_health_rollup_failure(
+            &not_found,
+            HealthFailOn::AtRisk
+        ));
+    }
+
+    #[test]
+    fn short_hash_formatting() {
+        assert_eq!(
+            format_short_hash("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            "0123456789ab"
+        );
+        assert_eq!(format_short_hash("short-hash"), "short-hash");
+    }
+
+    #[test]
+    fn resolve_contract_ref_handles_alias_unknown_and_bare_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record_path = dir.path().join(".sdkt-deployments.json");
+
+        // Bare C... ID passes through untouched even when record file does not exist.
+        let bare = resolve_contract_ref_from_path(
+            "CAE3U7JKESRWZHPEQ72DVNGOQ6WPA7HSPQZL5YV46NPCE4TMUPAGYMEC",
+            "testnet",
+            &record_path,
+        )
+        .expect("bare ID should pass through");
+        assert_eq!(
+            bare,
+            ResolvedContractRef {
+                contract_id: "CAE3U7JKESRWZHPEQ72DVNGOQ6WPA7HSPQZL5YV46NPCE4TMUPAGYMEC".to_string(),
+                alias: None,
+            }
+        );
+
+        // Missing record file + @alias produces a one-line error naming alias and profile.
+        let missing_file_err =
+            resolve_contract_ref_from_path("@token", "testnet", &record_path).unwrap_err();
+        assert!(missing_file_err.contains("@token"));
+        assert!(missing_file_err.contains("testnet"));
+
+        // Write a fixture record file and resolve a known alias.
+        let mut file = sdkt_core::deployment::DeploymentRecordFile::default();
+        file.set_record(
+            "testnet",
+            "token",
+            sdkt_core::deployment::DeploymentRecord {
+                contract_id: "CAE3U7JKESRWZHPEQ72DVNGOQ6WPA7HSPQZL5YV46NPCE4TMUPAGYMEC".to_string(),
+                wasm_hash: "00".repeat(32),
+                network: "testnet".to_string(),
+                timestamp: 1,
+                salt: None,
+            },
+        );
+        file.write(&record_path).expect("write record file");
+
+        let resolved = resolve_contract_ref_from_path("@token", "testnet", &record_path)
+            .expect("known alias should resolve");
+        assert_eq!(
+            resolved,
+            ResolvedContractRef {
+                contract_id: "CAE3U7JKESRWZHPEQ72DVNGOQ6WPA7HSPQZL5YV46NPCE4TMUPAGYMEC".to_string(),
+                alias: Some("token".to_string()),
+            }
+        );
+
+        // Unknown alias on the same profile fails naming both alias and profile.
+        let unknown_err =
+            resolve_contract_ref_from_path("@vault", "testnet", &record_path).unwrap_err();
+        assert!(unknown_err.contains("@vault"));
+        assert!(unknown_err.contains("testnet"));
     }
 }

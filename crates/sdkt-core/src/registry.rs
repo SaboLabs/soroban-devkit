@@ -129,15 +129,25 @@ pub struct OutputFormats {
     pub pretty: bool,
     /// `--format json` produces a parseable document on stdout alone.
     pub json: bool,
+    /// `--format sarif` produces a SARIF 2.1.0 report on stdout alone.
+    #[serde(default)]
+    pub sarif: bool,
 }
 
 const PRETTY: OutputFormats = OutputFormats {
     pretty: true,
     json: false,
+    sarif: false,
 };
 const PRETTY_JSON: OutputFormats = OutputFormats {
     pretty: true,
     json: true,
+    sarif: false,
+};
+const PRETTY_JSON_SARIF: OutputFormats = OutputFormats {
+    pretty: true,
+    json: true,
+    sarif: true,
 };
 
 /// How well this entry's claims are backed by observed execution.
@@ -308,11 +318,17 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
             "--rules",
             "--no-plugins",
             "--list-rules",
+            "--explain",
+            "--abi",
+            "--abi-contract",
             "--fail-on",
             "--save-baseline",
             "--baseline",
+            "--network-profile",
+            "--rpc-url",
+            "--network-passphrase",
         ],
-        formats: PRETTY_JSON,
+        formats: PRETTY_JSON_SARIF,
         evidence: Evidence::VerifiedLocal,
         notes: Some(
             "Findings are advisory signals, never proofs of exploitability; exits 0 by default, or 1 if findings meet or exceed --fail-on.",
@@ -436,7 +452,7 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
         command: &["call"],
         summary: "Read-only contract invocation via simulation; never signs or submits.",
         required_args: &["<contract-id>", "<function>"],
-        optional_args: &["--rpc-url", "--network-passphrase", "--args", "--args-json", "--abi", "--abi-contract", "--format"],
+        optional_args: &["--rpc-url", "--network-passphrase", "--args", "--args-json", "--args-file", "--abi", "--abi-contract", "--format"],
         formats: PRETTY_JSON,
         network: NetworkRequirement::Both,
         evidence: Evidence::Unverified,
@@ -480,14 +496,18 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
     Capability {
         id: "network.check",
         command: &["network", "check"],
-        summary: "Profile reachability + node health + protocol version; unreachable endpoint exits non-zero.",
+        summary: "Profile reachability + node health + protocol version; unreachable endpoint or passphrase mismatch exits non-zero.",
         required_args: &["<name>"],
         optional_args: &["--format"],
         formats: PRETTY_JSON,
+        exit: ExitSemantics::VERDICT_GATED,
         network: NetworkRequirement::Both,
         evidence: Evidence::VerifiedLocal,
         notes: Some(
-            "Resolves a SAVED profile by name and has no --rpc-url; verified against a saved profile on a reachable host.",
+            "Resolves a SAVED profile by name and has no --rpc-url; verified against a saved profile on a reachable host. \
+             Exit 0 only when the endpoint is reachable, healthy, and its reported passphrase matches the profile. \
+             A passphrase mismatch exits 1 with `passphrase_mismatch: true` in JSON output, consistent with \
+             `network diagnose` identity-mismatch behavior (registry.rs precedent: network.diagnose verdict gate).",
         ),
         ..Capability::BASE
     },
@@ -592,10 +612,10 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
         id: "identity.default",
         command: &["identity", "default"],
         summary: "Show or set the default identity.",
-        required_args: &["[name]"],
+        required_args: &["<name>"],
         safety: Safety::LocalWrite,
         evidence: Evidence::Unverified,
-        notes: Some("Not executed by the audit; read when called without a name, write when given one."),
+        notes: Some("Not executed by the audit; the CLI requires the identity name — there is no read-only no-name form."),
         ..Capability::BASE
     },
     // ---- Build / scaffold / package / lock -----------------------------------
@@ -759,12 +779,20 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
     Capability {
         id: "tx.validate",
         command: &["tx", "validate"],
-        summary: "Validate an envelope offline (structure, missing file, input resolution).",
+        summary: "Validate an envelope offline (structure, missing file, input resolution); --verify-signatures checks each named signer's signature against the outer envelope.",
         required_args: &["--envelope <xdr|file>"],
-        optional_args: &["--format"],
+        optional_args: &[
+            "--format",
+            "--verify-signatures",
+            "--signer",
+            "--network",
+            "--network-profile",
+            "--network-passphrase",
+        ],
         formats: PRETTY_JSON,
-        evidence: Evidence::Unverified,
-        notes: Some("Only the invalid-input path was observed (exit non-zero with a shared error message); a passing validation was not executed."),
+        evidence: Evidence::VerifiedLocal,
+        notes: Some("Signature verification exercised end-to-end via the CLI: both-valid exits 0, missing/invalid/wrong-network exit 1, no-signer and unparseable signer exit 2, duplicate signers deduplicated, unmatched signatures informational, and verification makes no RPC call."),
+        exit: ExitSemantics::VERDICT_GATED,
         ..Capability::BASE
     },
     Capability {
@@ -814,6 +842,81 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
         evidence: Evidence::VerifiedLocal,
         ..Capability::BASE
     },
+    // ---- Fuzzing / XDR utilities --------------------------------------------
+    Capability {
+        id: "fuzz.campaign",
+        command: &["fuzz", "campaign"],
+        summary: "Deterministic offline fuzz campaign against a contract WASM in an in-memory host; JSON campaign evidence with findings.",
+        required_args: &["[WASM]"],
+        optional_args: &[
+            "--config", "--seed", "--cases", "--function", "--artifact-dir",
+            "--auth", "--expect-success", "--expect-error", "--sequence-length",
+            "--sequence-every", "--resource-limit-is-finding", "--budget-capped",
+            "--replay", "--dry-run", "--format",
+        ],
+        formats: PRETTY_JSON,
+        exit: ExitSemantics::VERDICT_GATED,
+        safety: Safety::LocalWrite,
+        evidence: Evidence::VerifiedLocal,
+        notes: Some(
+            "The WASM positional is required unless --config supplies campaign.wasm. Writes finding artifacts plus campaign-evidence.json to --artifact-dir (default ./sdkt-fuzz-artifacts); --dry-run only prints the case plan and writes nothing. Exit 1 means findings were produced (valid report); usage/input errors exit 2. Also accepts --format jsonl (one JSON object per line), which OutputFormats cannot represent.",
+        ),
+        ..Capability::BASE
+    },
+    Capability {
+        id: "fuzz.replay",
+        command: &["fuzz", "replay"],
+        summary: "Replay a recorded finding artifact against its WASM and verify the finding reproduces.",
+        required_args: &["<ARTIFACT>", "--wasm <WASM>"],
+        optional_args: &["--format"],
+        formats: PRETTY_JSON,
+        exit: ExitSemantics::VERDICT_GATED,
+        evidence: Evidence::VerifiedLocal,
+        notes: Some(
+            "Exit 0 when the finding reproduces, 1 when it does not (valid report either way), 2 on usage/input error including a WASM hash mismatch. Also accepts --format jsonl, which OutputFormats cannot represent.",
+        ),
+        ..Capability::BASE
+    },
+    Capability {
+        id: "fuzz.compare",
+        command: &["fuzz", "compare"],
+        summary: "Compare two campaign evidence files: new, fixed, and persisting findings.",
+        required_args: &["--baseline <FILE>", "--new <FILE>"],
+        optional_args: &["--format"],
+        formats: PRETTY_JSON,
+        exit: ExitSemantics::VERDICT_GATED,
+        evidence: Evidence::VerifiedLocal,
+        notes: Some("Exit 1 when new findings exist (valid report); a WASM-hash mismatch between the two evidence files exits 2."),
+        ..Capability::BASE
+    },
+    Capability {
+        id: "decode",
+        command: &["decode"],
+        summary: "Decode base64 XDR to a human/JSON rendering, optionally ABI-aware.",
+        required_args: &["[XDR]"],
+        optional_args: &[
+            "--type", "--format", "--file", "--abi", "--abi-contract",
+            "--network-profile", "--rpc-url", "--network-passphrase",
+        ],
+        formats: PRETTY_JSON,
+        network: NetworkRequirement::Both,
+        evidence: Evidence::VerifiedLocal,
+        notes: Some(
+            "The XDR positional is required unless --file supplies the payload. Fully offline by default and with --abi <WASM>; only --abi-contract fetches the ABI from a deployed contract over RPC, which is what the network flags configure.",
+        ),
+        ..Capability::BASE
+    },
+    Capability {
+        id: "encode",
+        command: &["encode"],
+        summary: "Encode typed TYPE:VALUE values to a single base64 XDR ScVal string.",
+        required_args: &["<TYPE:VALUE>..."],
+        evidence: Evidence::VerifiedLocal,
+        notes: Some(
+            "No --format flag; stdout is the base64 XDR string alone. A json:<JSON> value encodes one composite value and is an input type, not an output format.",
+        ),
+        ..Capability::BASE
+    },
     // ---- Mutating capabilities: never agent-executable without confirmation ---
     Capability {
         id: "deploy",
@@ -839,7 +942,7 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
         command: &["invoke"],
         summary: "Signed, submitted state-changing invocation (sequence → simulate → sign → submit → poll).",
         required_args: &["<contract-id>", "<function>"],
-        optional_args: &["--args", "--identity", "--build-only", "--network-profile", "--format"],
+        optional_args: &["--args", "--args-json", "--args-file", "--identity", "--build-only", "--network-profile", "--format"],
         formats: PRETTY_JSON,
         safety: Safety::Mutating,
         requires_confirmation: true,
@@ -879,8 +982,8 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
         id: "storage.extend",
         command: &["storage", "extend"],
         summary: "Extend TTL of a contract footprint via ExtendFootprintTtl.",
-        required_args: &["<contract-id>"],
-        optional_args: &["--ledgers", "--identity", "--network-profile", "--format"],
+        required_args: &["--contract <C...>", "--ledgers <N>"],
+        optional_args: &["--identity", "--network-profile", "--format"],
         formats: PRETTY_JSON,
         safety: Safety::Mutating,
         requires_confirmation: true,
@@ -893,7 +996,7 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
         id: "storage.restore",
         command: &["storage", "restore"],
         summary: "Restore archived storage by adopting a simulation's restorePreamble.",
-        required_args: &["--envelope <xdr>"],
+        required_args: &["--contract <C...>", "--envelope <xdr>"],
         optional_args: &["--dry-run", "--identity", "--network-profile", "--format"],
         formats: PRETTY_JSON,
         safety: Safety::Mutating,
@@ -920,7 +1023,7 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
         id: "identity.fund",
         command: &["identity", "fund"],
         summary: "Fund an account via Testnet Friendbot.",
-        required_args: &["<name>"],
+        required_args: &["<name>", "--network-profile <profile>"],
         optional_args: &["--format"],
         formats: PRETTY_JSON,
         safety: Safety::Mutating,
@@ -934,7 +1037,7 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
 
 /// Number of described capabilities; kept as a const so the array length is
 /// checked by the compiler against every entry.
-const CAP_COUNT: usize = 54;
+const CAP_COUNT: usize = 59;
 
 #[cfg(test)]
 mod tests {
@@ -1093,8 +1196,12 @@ mod tests {
             "identity.fund",
             "identity.generate",
             "identity.list",
+            "fuzz.campaign",
+            "fuzz.replay",
+            "fuzz.compare",
+            "decode",
         ];
-        const NO_JSON: &[&str] = &["generate.client", "package.publish"];
+        const NO_JSON: &[&str] = &["generate.client", "package.publish", "encode"];
         for id in JSON {
             let c = find(id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(
@@ -1125,6 +1232,10 @@ mod tests {
             "diff",
             "deployment.verify",
             "network.diagnose",
+            "network.check",
+            "fuzz.campaign",
+            "fuzz.replay",
+            "fuzz.compare",
         ] {
             let c = find(id).expect("pinned verdict command");
             assert!(
@@ -1204,6 +1315,26 @@ mod tests {
             "unexpected mutating surface: {mutating:?}"
         );
         assert!(mutating.iter().all(|c| c.requires_confirmation));
+    }
+
+    #[test]
+    fn audit_and_audit_list_rules_are_distinguishable_by_sarif_format() {
+        let audit = find("audit").expect("audit entry");
+        let list_rules = find("audit.list_rules").expect("audit.list_rules entry");
+        assert!(audit.formats.pretty && audit.formats.json && audit.formats.sarif);
+        assert!(list_rules.formats.pretty && list_rules.formats.json && !list_rules.formats.sarif);
+        for flag in [
+            "--abi",
+            "--abi-contract",
+            "--network-profile",
+            "--rpc-url",
+            "--network-passphrase",
+        ] {
+            assert!(
+                audit.optional_args.contains(&flag),
+                "audit entry must list {flag}"
+            );
+        }
     }
 
     #[test]

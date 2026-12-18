@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use crate::artifact::{encode_scval_xdr_hex, FindingArtifact};
 use crate::auth::AuthMode;
 use crate::campaign::{
-    run_campaign_artifacts, sequence_case_counts, summarize, CampaignInput, CampaignResult,
+    plan_campaign, run_campaign_artifacts, sequence_case_counts, summarize, CampaignInput,
+    CampaignPlan, CampaignResult,
 };
 use crate::environment::Environment;
 use crate::error::FuzzError;
@@ -37,8 +38,19 @@ pub struct FuzzRunOptions {
     pub expect_success: Vec<String>,
     /// `--expect-error FN:TYPE:CODE` declarations.
     pub expect_error: Vec<String>,
+    /// Opt-in rule: budget-class host errors under a declared `Success`
+    /// classify as RESOURCE_LIMIT findings instead of UNEXPECTED_ERROR.
+    /// Default off — resource exhaustion is an outcome, not a verdict.
+    pub resource_limit_is_finding: bool,
+    /// `--budget-capped CPU:MEM`: deterministic per-case CPU/mem ceilings
+    /// (`BudgetPlan::Capped`) so the budget-exhaustion path can be
+    /// exercised at a known limit. `None` = the default budget.
+    pub budget_capped: Option<(u64, u64)>,
     /// Replay every written artifact (deterministic verification).
     pub replay: bool,
+    /// Plan the campaign and report the case plan without executing anything
+    /// or writing artifacts (see [`plan`]).
+    pub dry_run: bool,
 }
 
 impl Default for FuzzRunOptions {
@@ -52,7 +64,10 @@ impl Default for FuzzRunOptions {
             auth_mode: AuthMode::NoAuth,
             expect_success: Vec::new(),
             expect_error: Vec::new(),
+            resource_limit_is_finding: false,
+            budget_capped: None,
             replay: false,
+            dry_run: false,
         }
     }
 }
@@ -145,6 +160,8 @@ impl FuzzReport {
                 "reason_code": f.reason_code.name(),
                 "auth_mode": f.identity.auth_mode,
                 "mutation_id": f.identity.mutation_id,
+                "mutation_ids": f.identity.mutation_ids,
+                "operators": f.identity.operators,
                 "minimized": f.minimization.attempted && f.minimization.preserved,
             });
             out.push_str(
@@ -178,11 +195,38 @@ pub fn run(options: &FuzzRunOptions) -> Result<FuzzReport, FuzzError> {
     run_with_sequence(options, SequenceOptions::default())
 }
 
-/// Run a campaign with explicit multi-step [`SequenceOptions`].
-pub fn run_with_sequence(
+/// Plan a campaign (`--dry-run`): the case list a real run would execute,
+/// validating setup offline (config, expectations, WASM parse) without
+/// executing any case, writing artifacts, or touching the network.
+pub fn plan(options: &FuzzRunOptions) -> Result<CampaignPlan, FuzzError> {
+    plan_with_sequence(options, SequenceOptions::default())
+}
+
+/// [`plan`] with explicit multi-step [`SequenceOptions`].
+pub fn plan_with_sequence(
     options: &FuzzRunOptions,
     sequence: SequenceOptions,
-) -> Result<FuzzReport, FuzzError> {
+) -> Result<CampaignPlan, FuzzError> {
+    let (wasm, input) = campaign_input(options, sequence)?;
+    build_expectations(options)?;
+    // Same order as a real run: function/cases checks come before any
+    // WASM compilation, so both modes report the same error.
+    crate::campaign::validate_plan_inputs(&input)?;
+    // Reject the same setups a real run rejects, before planning:
+    // expectation validation (above) and offline WASM parse.
+    let config = crate::config::FuzzConfig {
+        seed: input.seed,
+        ..crate::config::FuzzConfig::default()
+    };
+    input.environment.validate(&config)?;
+    crate::executor::Executor::validate_offline(&wasm, &config)?;
+    plan_campaign(&input)
+}
+
+fn campaign_input(
+    options: &FuzzRunOptions,
+    sequence: SequenceOptions,
+) -> Result<(Vec<u8>, CampaignInput), FuzzError> {
     if sequence.sequence_every > 0 && sequence.sequence_length < 2 {
         return Err(FuzzError::InvalidConfig(format!(
             "sequence_length must be >= 2 when sequence_every > 0 (got {})",
@@ -200,7 +244,29 @@ pub fn run_with_sequence(
     input.auth_mode = options.auth_mode;
     input.sequence_length = sequence.sequence_length;
     input.sequence_every = sequence.sequence_every;
-    input.environment = Environment::default();
+    // A capped budget is opt-in via --budget-capped; the default budget is
+    // unchanged (BudgetPlan::Default).
+    input.environment = match options.budget_capped {
+        Some((cpu, mem)) => Environment {
+            budget: crate::environment::BudgetPlan::Capped { cpu, mem },
+            ..Environment::default()
+        },
+        None => Environment::default(),
+    };
+    Ok((wasm, input))
+}
+
+/// Run a campaign with explicit multi-step [`SequenceOptions`].
+pub fn run_with_sequence(
+    options: &FuzzRunOptions,
+    sequence: SequenceOptions,
+) -> Result<FuzzReport, FuzzError> {
+    if options.dry_run {
+        return Err(FuzzError::InvalidConfig(
+            "dry_run is set: call plan_with_sequence instead of running the campaign".to_string(),
+        ));
+    }
+    let (wasm, input) = campaign_input(options, sequence)?;
 
     let expectations = build_expectations(options)?;
     let (result, artifacts) = run_campaign_artifacts(&input, &expectations)?;
@@ -256,6 +322,7 @@ pub fn run_with_sequence(
         &written_artifacts,
         &replay_map,
         deterministic,
+        options.resource_limit_is_finding,
     );
 
     // Write the evidence file next to the artifacts (release-assurance input).
@@ -347,6 +414,9 @@ pub fn expand_seed(seed: u64) -> [u8; 32] {
 /// expectations map. Malformed declarations are configuration errors, not
 /// findings.
 fn build_expectations(options: &FuzzRunOptions) -> Result<BTreeMap<String, Expected>, FuzzError> {
+    // Run-level opt-in: the RESOURCE_LIMIT rule applies to every
+    // expectation built for this run (no per-function granularity).
+    let resource_limit_is_finding = options.resource_limit_is_finding;
     let mut map = BTreeMap::new();
     for f in &options.expect_success {
         map.insert(
@@ -355,6 +425,7 @@ fn build_expectations(options: &FuzzRunOptions) -> Result<BTreeMap<String, Expec
                 behavior: ExpectedBehavior::Success {
                     expect_return: None,
                 },
+                resource_limit_is_finding,
                 ..Default::default()
             },
         );
@@ -383,6 +454,7 @@ fn build_expectations(options: &FuzzRunOptions) -> Result<BTreeMap<String, Expec
                     error_type: error_type.to_string(),
                     code,
                 },
+                resource_limit_is_finding,
                 ..Default::default()
             },
         );

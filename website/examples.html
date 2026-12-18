@@ -75,14 +75,16 @@
         </div>
         <p class="mt-2 text-sm text-slate-400">Read the compiled artifact: size, SHA-256, custom sections, exports, and the contract spec. No network, no account.</p>
         <div class="mt-5 overflow-hidden rounded-xl border border-[#0A1A2E] bg-[#010916]">
-          <div class="border-b border-[#060D16] bg-[#010916] px-3 py-1.5 font-mono text-[10px] text-slate-500">wasm inspect — us_old.wasm</div>
+          <div class="border-b border-[#060D16] bg-[#010916] px-3 py-1.5 font-mono text-[10px] text-slate-500">wasm inspect — us_old.wasm · abbreviated output</div>
           <pre class="overflow-x-auto p-3.5 font-mono text-[11px] leading-6 text-slate-300"><code><span class="text-accent">$ sdkt wasm inspect us_old.wasm</span>
 Size: 198 bytes
-SHA-256: 05befa136e7f0829a5051d97b032f355a…
-Functions: 2
-  - fn transfer(1) -&gt; 0
-  - fn mint(1) -&gt; 0
-Events: 1</code></pre>
+SHA-256 Hash: 05befa136e7f0829a5051d97b032f355a5e65976397df90b224d141942dce46c
+Contract Spec Available: Yes
+  Functions: 2
+    - fn transfer(1) -&gt; 0
+    - fn mint(1) -&gt; 0
+  Custom Types: 1
+  Events: 1</code></pre>
         </div>
       </div>
 
@@ -95,11 +97,10 @@ Events: 1</code></pre>
         <div class="mt-5 overflow-hidden rounded-xl border border-[#0A1A2E] bg-[#010916]">
           <div class="border-b border-[#060D16] bg-[#010916] px-3 py-1.5 font-mono text-[10px] text-slate-500">audit — sample_token</div>
           <pre class="overflow-x-auto p-3.5 font-mono text-[11px] leading-6 text-slate-300"><code><span class="text-accent">$ sdkt audit examples/sample_token/src/lib.rs</span>
-Severity: 1 critical, 0 warning, 0 info
+Static Analysis Report: examples/sample_token/src/lib.rs
+Severity: 1 critical, 0 warning, 0 info (1 total)
 
-  <span class="text-[#FB7185]">[critical]</span> AUTH-001  [SampleToken::admin_action]
-  Function `SampleToken::admin_action` looks privileged
-  but does not call require_auth()</code></pre>
+  <span class="text-[#FB7185]">[critical]</span> AUTH-001  [SampleToken::admin_action]: Function `SampleToken::admin_action` looks privileged but does not call require_auth()</code></pre>
         </div>
       </div>
 
@@ -112,6 +113,9 @@ Severity: 1 critical, 0 warning, 0 info
         <div class="mt-5 overflow-hidden rounded-xl border border-[#0A1A2E] bg-[#010916]">
           <div class="border-b border-[#060D16] bg-[#010916] px-3 py-1.5 font-mono text-[10px] text-slate-500">diff — us_old → us_new</div>
           <pre class="overflow-x-auto p-3.5 font-mono text-[11px] leading-6 text-slate-300"><code><span class="text-accent">$ sdkt diff --old-wasm us_old.wasm --new-wasm us_new.wasm --upgrade-safety</span>
+Upgrade Safety
+==============
+
 Compatible: <span class="text-[#FB7185]">NO</span>
 
 Breaking:
@@ -136,13 +140,16 @@ Non-breaking:
           <div class="border-b border-[#060D16] bg-[#010916] px-3 py-1.5 font-mono text-[10px] text-slate-500">fuzz campaign + replay</div>
           <pre class="overflow-x-auto p-3.5 font-mono text-[11px] leading-6 text-slate-300"><code><span class="text-accent">$ sdkt fuzz campaign us_new.wasm --seed 42 --cases 4 \</span>
 <span class="text-accent">    --expect-error hello:Auth:6 --artifact-dir ./artifacts</span>
-executed=4 passed=2 expected_errors=0 <span class="text-[#F59E0B]">findings=2</span> skipped=0
+Campaign summary: executed=4 passed=2 expected_errors=0 <span class="text-[#F59E0B]">findings=2</span> skipped=0
 FINDING case0000 hello RETURN_MISMATCH (minimized_complexity=10)
-evidence: completed=true findings=2 minimized=2 <span class="text-[#34D399]">deterministic=true</span>
+FINDING case0002 hello RETURN_MISMATCH (minimized_complexity=10)
+artifact finding-case0000-return_mismatch.json canonical_hash=acf02eb099cfc0713817cad570e96a458f254fa7d89bf07749f56af7290f0d4d
+artifact finding-case0002-return_mismatch.json canonical_hash=7cfe57421af8a4fe5230b12cf178057edb4cb008dd559a1ff3efdba3489a38ba
+evidence: completed=true findings=2 minimized=2 replayed=0 <span class="text-[#34D399]">deterministic=true</span>
 
 <span class="text-accent">$ sdkt fuzz replay ./artifacts/finding-case0000-return_mismatch.json \</span>
 <span class="text-accent">    --wasm us_new.wasm</span>
-<span class="text-[#34D399]">REPRODUCED</span> reason=RETURN_MISMATCH</code></pre>
+<span class="text-[#34D399]">REPRODUCED</span> reason=RETURN_MISMATCH artifact_hash=acf02eb099cfc0713817cad570e96a458f254fa7d89bf07749f56af7290f0d4d observation_hash=f75974976541f47aca9440a8882aa7769ebf484f9a57dd7b8e0ac66085fd1560 canonical=9eefb2aa80a201209bbd657d2fc484b612347fe26e79a727704ccf862b08cc09</code></pre>
         </div>
       </div>
     </div>

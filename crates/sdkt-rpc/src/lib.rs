@@ -16,6 +16,7 @@ pub mod simulate;
 pub mod storage;
 pub mod submission;
 pub mod transaction;
+pub mod transactions;
 pub mod wasm;
 
 pub use account::{
@@ -36,7 +37,9 @@ pub use events::{
     PaginatedEvents, PaginationOptions, TopicFilter, DEFAULT_ALL_PAGES_MAX, TOPIC_WILDCARD_ONE,
     TOPIC_WILDCARD_REST,
 };
-pub use fee::{estimate_dynamic_fee, get_fee_stats, FeeDistribution, FeeStats};
+pub use fee::{
+    estimate_dynamic_fee, estimate_dynamic_fee_with_stats, get_fee_stats, FeeDistribution, FeeStats,
+};
 pub use inspect::{
     inspect_contract, probe_deployed_executable, resolve_external_executable, ContractInspection,
     DeployedExecutable, ExecutableResolutionError, StorageKeyInfo, TtlInfoSummary,
@@ -62,4 +65,11 @@ pub use submission::{
     TransactionStatusResponse,
 };
 pub use transaction::{inspect_transaction, TransactionInspection};
+pub use transactions::{
+    get_account_transactions, validate_account_transactions_request, AccountTransaction,
+    AccountTransactionsOptions, AccountTransactionsScan, GetTransactionsPagination,
+    GetTransactionsRequest, TRANSACTIONS_DEFAULT_LOOKBACK, TRANSACTIONS_LIMIT_DEFAULT,
+    TRANSACTIONS_LIMIT_MAX, TRANSACTIONS_LIMIT_MIN, TRANSACTIONS_MAX_MATCHES_DEFAULT,
+    TRANSACTIONS_MAX_PAGES_DEFAULT,
+};
 pub use wasm::get_wasm_metadata;

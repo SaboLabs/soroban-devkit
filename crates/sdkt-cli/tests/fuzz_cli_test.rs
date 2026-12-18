@@ -58,7 +58,7 @@ fn temp_dir(label: &str) -> PathBuf {
 #[test]
 fn cli_campaign_finding_exits_one_and_writes_artifacts() {
     let out = temp_dir("finding");
-    fuzz_campaign(&[
+    let output = fuzz_campaign(&[
         &fixture("us_new.wasm"),
         "--cases",
         "4",
@@ -75,7 +75,12 @@ fn cli_campaign_finding_exits_one_and_writes_artifacts() {
     .failure()
     .code(1)
     .stdout(predicate::str::contains("findings"))
-    .stdout(predicate::str::contains("RETURN_MISMATCH"));
+    .stdout(predicate::str::contains("RETURN_MISMATCH"))
+    .get_output()
+    .stdout
+    .clone();
+    let stdout: Value = serde_json::from_slice(&output).expect("campaign JSON evidence");
+    assert_campaign_provenance(&stdout);
 
     // Artifacts: one per finding, named deterministically.
     let mut artifacts = std::fs::read_dir(&out)
@@ -109,9 +114,19 @@ fn cli_campaign_finding_exits_one_and_writes_artifacts() {
     let evidence = out.join("campaign-evidence.json");
     let text = std::fs::read_to_string(&evidence).expect("evidence written");
     let value: Value = serde_json::from_str(&text).expect("evidence is JSON");
+    assert_campaign_provenance(&value);
     assert_eq!(value["campaign_completed"], true);
     assert!(value["findings"].as_array().is_some_and(|f| !f.is_empty()));
     assert_eq!(value["deterministic"], true);
+}
+
+fn assert_campaign_provenance(evidence: &Value) {
+    assert_eq!(
+        evidence["schema_version"],
+        sdkt_fuzz::CAMPAIGN_EVIDENCE_SCHEMA_VERSION
+    );
+    assert_eq!(evidence["tool"], "sdkt");
+    assert_eq!(evidence["version"], env!("CARGO_PKG_VERSION"));
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +242,116 @@ fn cli_replay_reproduces_and_exits_zero() {
     .code(0)
     .stdout(predicate::str::contains("REPRODUCED"))
     .stdout(predicate::str::contains("RETURN_MISMATCH"));
+}
+
+/// Produce one finding artifact via a short campaign, as the replay tests
+/// above do inline.
+fn produce_artifact(label: &str, seed: &str) -> PathBuf {
+    let out = temp_dir(label);
+    fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "4",
+        "--seed",
+        seed,
+        "--expect-error",
+        "hello:Storage:3",
+        "--artifact-dir",
+        out.to_str().unwrap(),
+    ])
+    .assert()
+    .failure()
+    .code(1);
+
+    std::fs::read_dir(&out)
+        .expect("dir readable")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("finding-") && n.ends_with(".json"))
+        })
+        .expect("at least one finding artifact")
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Replay --format json / jsonl (#328): same verdict, machine-readable;
+//     an unknown format is a usage error. Pretty/default output is pinned
+//     by cli_replay_reproduces_and_exits_zero above.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_replay_format_json_prints_parseable_verdict() {
+    let artifact = produce_artifact("replay-json", "17");
+
+    let output = fuzz(&[
+        "replay",
+        artifact.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .success()
+    .code(0)
+    .get_output()
+    .stdout
+    .clone();
+
+    let stdout = String::from_utf8_lossy(&output);
+    let verdict: Value = serde_json::from_str(stdout.trim()).expect("stdout is one JSON object");
+    assert_eq!(verdict["result"], "reproduced");
+    assert_eq!(verdict["reason_code"], "RETURN_MISMATCH");
+    assert!(verdict["canonical_hash"].is_string());
+}
+
+#[test]
+fn cli_replay_format_jsonl_prints_one_json_object() {
+    let artifact = produce_artifact("replay-jsonl", "19");
+
+    let output = fuzz(&[
+        "replay",
+        artifact.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+        "--format",
+        "jsonl",
+    ])
+    .assert()
+    .success()
+    .code(0)
+    .get_output()
+    .stdout
+    .clone();
+
+    let stdout = String::from_utf8_lossy(&output);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "jsonl replay prints exactly one object: {stdout}"
+    );
+    let verdict: Value = serde_json::from_str(lines[0]).expect("line is a JSON object");
+    assert_eq!(verdict["result"], "reproduced");
+}
+
+#[test]
+fn cli_replay_bad_format_is_usage_error() {
+    let artifact = produce_artifact("replay-bad-format", "23");
+
+    fuzz(&[
+        "replay",
+        artifact.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+        "--format",
+        "nope",
+    ])
+    .assert()
+    .failure()
+    .code(2)
+    .stderr(predicate::str::contains("invalid format 'nope'"));
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +668,10 @@ fn compare_evidence_file(
         artifacts_available: false,
         replay: BTreeMap::new(),
         deterministic: true,
+        resource_limit_is_finding: false,
+        schema_version: sdkt_fuzz::CAMPAIGN_EVIDENCE_SCHEMA_VERSION,
+        tool: "sdkt".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let path = dir.join(name);
     std::fs::write(&path, serde_json::to_string_pretty(&evidence).unwrap()).unwrap();
@@ -909,4 +1038,397 @@ fn cli_campaign_default_path_parity_when_sequence_flags_omitted() {
     let ev: Value = serde_json::from_str(&ev_text).unwrap();
     assert_eq!(ev["config"]["sequence_length"], 2);
     assert_eq!(ev["config"]["sequence_every"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// 9. RESOURCE_LIMIT opt-in rule (--resource-limit-is-finding)
+// ---------------------------------------------------------------------------
+//
+// A budget-class host error under a declared Success is UNEXPECTED_ERROR
+// without the rule and RESOURCE_LIMIT with it. The campaign needs a way to
+// hit the budget-exhaustion path deterministically, which is what
+// --budget-capped CPU:MEM exposes (`BudgetPlan::Capped`, the engine's
+// purpose-built deterministic budget-exhaustion path). Known fixture
+// behavior through explicit declarations — no real vulnerability discovery.
+
+/// Without the rule: a Budget error under --expect-success classifies as
+/// UNEXPECTED_ERROR, and the evidence does not record the rule.
+#[test]
+fn cli_campaign_budget_error_without_rule_is_unexpected_error() {
+    let out = temp_dir("rl-off");
+    fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "1",
+        "--seed",
+        "7",
+        // Pin the exercised function: without this the single case targets
+        // functions[0], which only happens to be `hello` in this fixture.
+        "--function",
+        "hello",
+        "--expect-success",
+        "hello",
+        "--budget-capped",
+        "1:1",
+        "--artifact-dir",
+        out.to_str().unwrap(),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .stdout(predicate::str::contains("UNEXPECTED_ERROR"))
+    .stdout(predicate::str::contains("RESOURCE_LIMIT").not());
+
+    // Default-off evidence must not carry the rule at all (byte-identical
+    // to pre-flag evidence).
+    let evidence = std::fs::read_to_string(out.join("campaign-evidence.json")).unwrap();
+    assert!(
+        !evidence.contains("resource_limit"),
+        "default-off evidence must not record the rule: {evidence}"
+    );
+}
+
+/// With the rule: the same campaign classifies the Budget error as
+/// RESOURCE_LIMIT, and the evidence records that the rule was enabled.
+#[test]
+fn cli_campaign_budget_error_with_rule_is_resource_limit() {
+    let out = temp_dir("rl-on");
+    fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "1",
+        "--seed",
+        "7",
+        // Pin the exercised function: without this the single case targets
+        // functions[0], which only happens to be `hello` in this fixture.
+        "--function",
+        "hello",
+        "--expect-success",
+        "hello",
+        "--budget-capped",
+        "1:1",
+        "--resource-limit-is-finding",
+        "--artifact-dir",
+        out.to_str().unwrap(),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .stdout(predicate::str::contains("RESOURCE_LIMIT"));
+
+    let evidence = std::fs::read_to_string(out.join("campaign-evidence.json")).unwrap();
+    assert!(
+        evidence.contains(r#""resource_limit_is_finding": true"#),
+        "enabled evidence must record the rule: {evidence}"
+    );
+}
+
+/// Default behavior is byte-identical to today: without --budget-capped the
+/// same campaign has no budget error at all — hello passes, no findings,
+/// no RESOURCE_LIMIT anywhere.
+#[test]
+fn cli_campaign_default_budget_behavior_unchanged() {
+    fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "1",
+        "--seed",
+        "7",
+        // Pin the exercised function: without this the single case targets
+        // functions[0], which only happens to be `hello` in this fixture.
+        "--function",
+        "hello",
+        "--expect-success",
+        "hello",
+    ])
+    .assert()
+    .success()
+    .code(0)
+    .stdout(predicate::str::contains("findings=0"))
+    .stdout(predicate::str::contains("RESOURCE_LIMIT").not());
+}
+
+/// Malformed --budget-capped is a usage error (exit 2), never a finding.
+#[test]
+fn cli_campaign_budget_capped_malformed_is_usage_error() {
+    fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "1",
+        "--expect-success",
+        "hello",
+        "--budget-capped",
+        "abc",
+    ])
+    .assert()
+    .failure()
+    .code(2)
+    .stderr(predicate::str::contains("budget-capped"));
+}
+
+// ---------------------------------------------------------------------------
+// `--dry-run`: plan without executing (issue #511)
+// ---------------------------------------------------------------------------
+
+fn dry_run_json(args: &[&str]) -> serde_json::Value {
+    let owned = fixture("us_new.wasm");
+    let mut all = vec![owned.as_str()];
+    all.extend_from_slice(args);
+    let out = fuzz_campaign(&all)
+        .args(["--dry-run", "--format", "json"])
+        .output()
+        .expect("run sdkt");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("plan is json")
+}
+
+#[test]
+fn dry_run_is_deterministic_for_same_seed() {
+    let a = fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--seed",
+        "7",
+        "--cases",
+        "12",
+        "--dry-run",
+    ])
+    .output()
+    .unwrap();
+    let b = fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--seed",
+        "7",
+        "--cases",
+        "12",
+        "--dry-run",
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(a.status.code(), Some(0));
+    assert_eq!(a.stdout, b.stdout, "pretty plans must be byte-identical");
+    let ja = dry_run_json(&["--seed", "7", "--cases", "12"]);
+    let jb = dry_run_json(&["--seed", "7", "--cases", "12"]);
+    assert_eq!(ja, jb);
+}
+
+#[test]
+fn dry_run_case_count_equals_cases() {
+    for n in [1usize, 5, 17] {
+        let plan = dry_run_json(&["--cases", &n.to_string()]);
+        assert_eq!(plan["cases"].as_array().unwrap().len(), n);
+    }
+}
+
+#[test]
+fn dry_run_functions_are_selectable_and_filter_applies() {
+    let plan = dry_run_json(&["--cases", "9"]);
+    let fns: std::collections::BTreeSet<String> = plan["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["function"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!fns.is_empty());
+    let wasm = std::fs::read(fixture("us_new.wasm")).unwrap();
+    let input = sdkt_fuzz::CampaignInput::new(&wasm, [0u8; 32]).unwrap();
+    let (selectable, _) = input.selectable();
+    for f in &fns {
+        assert!(selectable.contains(f), "{f} not selectable");
+    }
+    let only = selectable[0].clone();
+    let filtered = dry_run_json(&["--cases", "4", "--function", &only]);
+    for c in filtered["cases"].as_array().unwrap() {
+        assert_eq!(c["function"], only.as_str());
+        assert!(c["auth_mode"].is_string());
+        assert!(c["operators"].is_array());
+    }
+}
+
+#[test]
+fn dry_run_unknown_function_errors_like_a_real_run() {
+    let wasm = fixture("us_new.wasm");
+    let dry = fuzz_campaign(&[&wasm, "--function", "no_such_fn", "--dry-run"])
+        .output()
+        .unwrap();
+    let real = fuzz_campaign(&[&wasm, "--function", "no_such_fn"])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(2));
+    assert_eq!(dry.status.code(), real.status.code());
+    assert_eq!(dry.stderr, real.stderr);
+}
+
+#[test]
+fn dry_run_writes_no_artifacts() {
+    let dir = temp_dir("dry-run-artifacts");
+    let target = dir.join("artifacts");
+    let out = fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "6",
+        "--expect-success",
+        "hello",
+        "--artifact-dir",
+        target.to_str().unwrap(),
+        "--dry-run",
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!target.exists(), "dry run must not create the artifact dir");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// --config FILE: TOML campaign definitions and precedence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_campaign_config_matches_equivalent_flag_run() {
+    let dir = temp_dir("config-parity");
+    let cfg_dir = dir.join("cfg-out");
+    let flag_dir = dir.join("flag-out");
+    let wasm = fixture("us_new.wasm");
+    let wasm_toml = toml::Value::String(wasm.clone()).to_string();
+
+    let cfg_path = dir.join("fuzz.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"[campaign]
+wasm = {wasm_toml}
+seed = 7
+cases = 4
+auth = "no-auth"
+
+[[expect.error]]
+function = "hello"
+type = "Storage"
+code = 3
+"#
+        ),
+    )
+    .expect("write fuzz.toml");
+
+    let cfg_out = fuzz_campaign(&[
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--artifact-dir",
+        cfg_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .get_output()
+    .stdout
+    .clone();
+
+    let flag_out = fuzz_campaign(&[
+        &wasm,
+        "--seed",
+        "7",
+        "--cases",
+        "4",
+        "--auth",
+        "no-auth",
+        "--expect-error",
+        "hello:Storage:3",
+        "--artifact-dir",
+        flag_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .get_output()
+    .stdout
+    .clone();
+
+    let cfg_json: Value = serde_json::from_slice(&cfg_out).expect("cfg json");
+    let flag_json: Value = serde_json::from_slice(&flag_out).expect("flag json");
+    assert_eq!(cfg_json["findings"], flag_json["findings"]);
+
+    let cfg_ev: Value = serde_json::from_str(
+        &std::fs::read_to_string(cfg_dir.join("campaign-evidence.json")).unwrap(),
+    )
+    .unwrap();
+    let flag_ev: Value = serde_json::from_str(
+        &std::fs::read_to_string(flag_dir.join("campaign-evidence.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg_ev["config"], flag_ev["config"]);
+    assert_eq!(cfg_ev["findings"], flag_ev["findings"]);
+}
+
+#[test]
+fn cli_campaign_config_flag_overrides_and_validation_errors() {
+    let dir = temp_dir("config-overrides");
+    let wasm = fixture("us_new.wasm");
+    let wasm_toml = toml::Value::String(wasm.clone()).to_string();
+    let cfg_path = dir.join("fuzz.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"[campaign]
+wasm = {wasm_toml}
+seed = 1
+cases = 50
+"#
+        ),
+    )
+    .expect("write fuzz.toml");
+
+    // --cases 10 overrides cases = 50 in the config file.
+    let out_override = dir.join("override-out");
+    fuzz_campaign(&[
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--cases",
+        "10",
+        "--artifact-dir",
+        out_override.to_str().unwrap(),
+    ])
+    .assert()
+    .success()
+    .code(0)
+    .stdout(predicate::str::contains("executed=10"));
+
+    // Unknown key rejects before running any case, naming both key and file.
+    let bad_cfg = dir.join("unknown-key.toml");
+    std::fs::write(
+        &bad_cfg,
+        format!(
+            r#"[campaign]
+wasm = {wasm_toml}
+unknown_field = true
+"#
+        ),
+    )
+    .unwrap();
+    fuzz_campaign(&["--config", bad_cfg.to_str().unwrap()])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("unknown_field"))
+        .stderr(predicate::str::contains("unknown-key.toml"));
+
+    // Positional WASM mismatching campaign.wasm exits 2 naming both values.
+    fuzz_campaign(&["other.wasm", "--config", cfg_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("other.wasm"))
+        .stderr(predicate::str::contains(&wasm));
 }

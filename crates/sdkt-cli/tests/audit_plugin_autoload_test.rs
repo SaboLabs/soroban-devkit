@@ -94,7 +94,14 @@ fn test_incompatible_abi_plugin_warning_and_skip_without_rules() {
         .stderr(predicate::str::contains(
             "Warning: skipping plugin 'incompatible-rule': ABI mismatch (plugin v99.x, host v1.x)",
         ))
-        .stdout(predicate::str::contains("Rules loaded:").not())
+        // The skipped plugin is counted in the report (issue #385), while
+        // the warning and warn-and-continue behaviour are unchanged.
+        .stdout(predicate::str::contains(
+            "Rules loaded: 7 built-in, 0 plugins",
+        ))
+        .stdout(predicate::str::contains(
+            "Plugins skipped: 1 (incompatible-rule: ABI mismatch (plugin v99.x, host v1.x))",
+        ))
         .stdout(predicate::str::contains("No issues found."));
 }
 
@@ -125,7 +132,14 @@ fn test_incompatible_abi_plugin_warning_and_skip_with_rules_flag() {
         .stderr(predicate::str::contains(
             "Warning: skipping plugin 'incompatible-rule': ABI mismatch (plugin v99.x, host v1.x)",
         ))
-        .stdout(predicate::str::contains("Rules loaded:").not())
+        // The skipped plugin is counted in the report (issue #385), while
+        // the warning and warn-and-continue behaviour are unchanged.
+        .stdout(predicate::str::contains(
+            "Rules loaded: 7 built-in, 0 plugins",
+        ))
+        .stdout(predicate::str::contains(
+            "Plugins skipped: 1 (incompatible-rule: ABI mismatch (plugin v99.x, host v1.x))",
+        ))
         .stdout(predicate::str::contains("No issues found."));
 }
 

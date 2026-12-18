@@ -88,7 +88,8 @@ pub mod state_compare;
 pub use artifact::{CampaignConfig, FindingArtifact, SCHEMA_VERSION};
 pub use auth::AuthMode;
 pub use campaign::{
-    run_campaign, run_campaign_artifacts, sequence_case_counts, CampaignInput, CampaignResult,
+    plan_campaign, run_campaign, run_campaign_artifacts, sequence_case_counts, CampaignInput,
+    CampaignPlan, CampaignResult, PlannedCaseSummary,
 };
 pub use case::{FunctionCall, FuzzCase};
 pub use compare::{compare_evidence, EvidenceComparison};
@@ -100,11 +101,14 @@ pub use differential::{
 };
 pub use environment::{network_faithful_plan, BudgetCoverage, BudgetPlan, Environment};
 pub use error::{FuzzError, SetupError};
-pub use evidence::{CampaignEvidence, ReplayStatus};
+pub use evidence::{CampaignEvidence, ReplayStatus, CAMPAIGN_EVIDENCE_SCHEMA_VERSION};
 pub use executor::Executor;
 pub use finding::{CaseIdentity, Finding, SkippedFunction};
 pub use generator::{GeneratedCall, GenerationCaps, GeneratorError, UnsupportedContractType};
-pub use minimizer::{minimize_with_oracle, Minimization, MinimizationOutcome, MinimizationTarget};
+pub use minimizer::{
+    minimize_with_oracle, sequence_complexity, Minimization, MinimizationOutcome,
+    MinimizationTarget,
+};
 pub use mutation::{Mutation, MutationError, Operator};
 pub use network_profile::{
     network_id_from_passphrase, network_name_for_passphrase, CostParamEntrySnapshot,
@@ -119,7 +123,8 @@ pub use oracle::{Classification, Expected, ExpectedBehavior, Oracle, ReasonCode}
 pub use profile_bridge::{profile_from_capture, CaptureInput};
 pub use replay::{parse_artifact, replay, replay_json, ReplayError, ReplayOutcome};
 pub use runner::{
-    artifact_file_name, expand_seed, load_artifact, replay_line, run as run_fuzz, run_replay,
+    artifact_file_name, expand_seed, load_artifact, plan as plan_fuzz,
+    plan_with_sequence as plan_fuzz_with_sequence, replay_line, run as run_fuzz, run_replay,
     run_with_sequence as run_fuzz_with_sequence, FuzzReport, FuzzRunOptions, ReplayOptions,
     SequenceOptions,
 };
