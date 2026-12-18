@@ -117,6 +117,14 @@
 
   function clearError() { errorBox.hidden = true; }
 
+  // Candidate-side rejection: the inspected base report stays on screen and
+  // exportable — only the candidate was refused, so unlike showError this
+  // must not clear results or the last inspection.
+  function showCandidateError(msg) {
+    errorMsg.textContent = msg;
+    errorBox.hidden = false;
+  }
+
   function beginSelection() { return ++selection; }
   function isCurrent(gen) { return gen === selection; }
 
@@ -734,6 +742,8 @@
       })
       .then((verdict) => {
         if (!verdict || !isCurrent(gen)) return;
+        clearError();
+        results.classList.remove('hidden');
         renderUpgrade(verdict);
         setStatus('ok', verdict.compatible ? 'upgrade is compatible' : 'breaking changes detected');
       }).catch((err) => {
@@ -843,7 +853,11 @@
         if (!isCurrent(gen)) return;
         const file = new File([new Uint8Array(buf)], ex.label, { type: 'application/wasm' });
         if (key === 'us_new' && currentFile) {
-          if (file.size > MAX_WASM_BYTES) throw new Error(tooLargeMessage(file.size));
+          if (file.size > MAX_WASM_BYTES) {
+            setStatus('err', 'file too large');
+            showCandidateError(tooLargeMessage(file.size));
+            return;
+          }
           candidateFile = file;
           candidateName.textContent = file.name;
           compareFiles(gen);
@@ -947,7 +961,7 @@
     lastVerdict = null;
     if (file.size > MAX_WASM_BYTES) {
       setStatus('err', 'file too large');
-      showError(tooLargeMessage(file.size));
+      showCandidateError(tooLargeMessage(file.size));
       return;
     }
     candidateFile = file;

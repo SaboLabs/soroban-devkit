@@ -158,4 +158,23 @@ assert.equal(worker.inspects.length, 2, 'oversized file never reaches the worker
 assert.match(els.get('errorMsg').textContent, /too large/i, 'error names the problem');
 assert.match(els.get('errorMsg').textContent, /16\.00 MiB/, 'error names the limit');
 
+// 5) Oversized candidate rejection keeps the base report; a valid candidate
+//    afterwards compares, clears the error, and shows results.
+els.get('results').classList.remove('hidden');
+els.get('candidateInput').files = [oversized];
+handlers.get('candidate')();
+await tick();
+assert.equal(worker.diffs.length, 1, 'oversized candidate never reaches the worker');
+assert.match(els.get('errorMsg').textContent, /16\.00 MiB/, 'candidate error names the limit');
+assert.equal(els.get('errorBox').hidden, false, 'candidate error visible');
+assert.equal(els.get('results').classList.contains('hidden'), false, 'base report stays visible');
+els.get('candidateInput').files = [makeFile('candidate2.wasm', [8, 9])];
+handlers.get('candidate')();
+await tick();
+assert.equal(worker.diffs.length, 2, 'valid candidate compares after rejection');
+worker.answerDiff(1, { compatible: true, breaking_changes: [], non_breaking_changes: [] });
+await tick();
+assert.equal(els.get('errorBox').hidden, true, 'successful comparison clears the error');
+assert.equal(els.get('results').classList.contains('hidden'), false, 'results visible after comparison');
+
 console.log('transfer.test.mjs: all assertions passed');
