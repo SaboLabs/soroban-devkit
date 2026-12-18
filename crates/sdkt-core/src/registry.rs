@@ -318,6 +318,7 @@ const CAPABILITIES: [Capability; CAP_COUNT] = [
             "--rules",
             "--no-plugins",
             "--list-rules",
+            "--explain",
             "--abi",
             "--abi-contract",
             "--fail-on",
