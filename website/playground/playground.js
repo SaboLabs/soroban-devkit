@@ -38,12 +38,19 @@
 
   const REQUEST_TIMEOUT_MS = 30000;  // 30 seconds — timeout for worker requests
 
+  // Maximum contract size accepted for inspection. Soroban contracts are
+  // far smaller than this on-chain; 16 MiB leaves generous headroom for
+  // unstripped builds while keeping a dropped artifact from cloning
+  // hundreds of megabytes into the worker and freezing the page.
+  const MAX_WASM_BYTES = 16 * 1024 * 1024;
+
   let nextId = 1;
   const pending = new Map();
+  // Only File references are retained: posted byte buffers are transferred
+  // to the worker (detached here), so bytes are re-read from the File
+  // whenever they are needed again (retry, diff).
   let currentFile = null;
-  let currentBytes = null;
   let candidateFile = null;
-  let candidateBytes = null;
   let inspected = false;
   // Last successful inspection, kept for report export (issue #514). Cleared
   // whenever a new selection starts, inspection fails, or the page resets, so
@@ -77,6 +84,11 @@
     return (bytes / 1048576).toFixed(2) + ' MiB';
   }
 
+  function tooLargeMessage(size) {
+    return 'File is too large: ' + fmtSize(size) + ' exceeds the playground limit of ' +
+      fmtSize(MAX_WASM_BYTES) + '. Choose a smaller .wasm file.';
+  }
+
   function setStatus(kind, text) {
     status.className = 'status';
     if (kind) status.classList.add(kind);
@@ -104,6 +116,14 @@
   }
 
   function clearError() { errorBox.hidden = true; }
+
+  // Candidate-side rejection: the inspected base report stays on screen and
+  // exportable — only the candidate was refused, so unlike showError this
+  // must not clear results or the last inspection.
+  function showCandidateError(msg) {
+    errorMsg.textContent = msg;
+    errorBox.hidden = false;
+  }
 
   function beginSelection() { return ++selection; }
   function isCurrent(gen) { return gen === selection; }
@@ -143,7 +163,15 @@
       }, REQUEST_TIMEOUT_MS);
       
       pending.set(id, { resolve: resolve_, reject: reject_ });
-      worker.postMessage(Object.assign({ id }, msg));
+      // Transfer (do not clone) each posted Uint8Array's buffer: ownership
+      // moves to the worker and the sender's buffer is detached, so the
+      // main thread never holds a second copy of the contract bytes.
+      const transfer = [];
+      for (const key of ['bytes', 'oldBytes', 'newBytes']) {
+        const value = msg[key];
+        if (value instanceof Uint8Array) transfer.push(value.buffer);
+      }
+      worker.postMessage(Object.assign({ id }, msg), transfer);
     });
   }
 
@@ -696,28 +724,43 @@
   }
 
   function compareFiles(gen) {
-    if (!currentBytes || !candidateBytes) return;
+    if (!currentFile || !candidateFile) return;
     lastVerdict = null;
     setStatus('loading', 'comparing…');
-    post({ type: 'diff', oldBytes: currentBytes, newBytes: candidateBytes }).then((verdict) => {
-      if (!isCurrent(gen)) return;
-      renderUpgrade(verdict);
-      setStatus('ok', verdict.compatible ? 'upgrade is compatible' : 'breaking changes detected');
-    }).catch((err) => {
-      if (!isCurrent(gen)) return;
-      const errMsg = String(err && err.message ? err.message : err);
-      const isTimeout = errMsg.includes('timed out');
-      setStatus('err', isTimeout ? 'comparison timed out' : 'comparison failed');
-      renderUpgrade(null);
-      const sec = results.querySelector('[data-upgrade-safety]');
-      if (sec) {
-        if (isTimeout) {
-          sec.appendChild(kvTable([['Error', errMsg + '. The comparison timed out; the file may be too large or complex. Reload and try again.']]));
-        } else {
-          sec.appendChild(kvTable([['Error', errMsg]]));
+    // Both buffers were detached when first posted, so re-read the bytes
+    // from the retained Files and transfer the fresh buffers.
+    Promise.all([currentFile.arrayBuffer(), candidateFile.arrayBuffer()])
+      .then(([oldBuf, newBuf]) => {
+        if (!isCurrent(gen)) return null;
+        if (oldBuf.byteLength > MAX_WASM_BYTES) throw new Error(tooLargeMessage(oldBuf.byteLength));
+        if (newBuf.byteLength > MAX_WASM_BYTES) throw new Error(tooLargeMessage(newBuf.byteLength));
+        return post({
+          type: 'diff',
+          oldBytes: new Uint8Array(oldBuf),
+          newBytes: new Uint8Array(newBuf),
+        });
+      })
+      .then((verdict) => {
+        if (!verdict || !isCurrent(gen)) return;
+        clearError();
+        results.classList.remove('hidden');
+        renderUpgrade(verdict);
+        setStatus('ok', verdict.compatible ? 'upgrade is compatible' : 'breaking changes detected');
+      }).catch((err) => {
+        if (!isCurrent(gen)) return;
+        const errMsg = String(err && err.message ? err.message : err);
+        const isTimeout = errMsg.includes('timed out');
+        setStatus('err', isTimeout ? 'comparison timed out' : 'comparison failed');
+        renderUpgrade(null);
+        const sec = results.querySelector('[data-upgrade-safety]');
+        if (sec) {
+          if (isTimeout) {
+            sec.appendChild(kvTable([['Error', errMsg + '. The comparison timed out; the file may be too large or complex. Reload and try again.']]));
+          } else {
+            sec.appendChild(kvTable([['Error', errMsg]]));
+          }
         }
-      }
-    });
+      });
   }
 
   /* ---------- file flow ---------- */
@@ -731,10 +774,13 @@
     if (gen === undefined) setExampleParam(null);
     // Extension + content validation happens in inspect() after read; the
     // picker is restricted to .wasm already, but drops can bypass that.
+    if (file.size > MAX_WASM_BYTES) {
+      setStatus('err', 'file too large');
+      showError(tooLargeMessage(file.size));
+      return;
+    }
     currentFile = file;
-    currentBytes = null;
     candidateFile = null;
-    candidateBytes = null;
     candidateInput.value = '';
     candidateName.textContent = 'No candidate loaded';
     filebar.hidden = false;
@@ -752,9 +798,10 @@
   function inspectFile(file, gen) {
     file.arrayBuffer().then((buf) => {
       if (!isCurrent(gen)) return;
-      const bytes = new Uint8Array(buf);
-      currentBytes = bytes;
-      return post({ type: 'inspect', bytes });
+      if (buf.byteLength > MAX_WASM_BYTES) throw new Error(tooLargeMessage(buf.byteLength));
+      // Transferred by post(): this thread's buffer detaches, and a retry
+      // re-reads the retained File instead of touching a detached buffer.
+      return post({ type: 'inspect', bytes: new Uint8Array(buf) });
     }).then((result) => {
       if (!isCurrent(gen)) return;
       const dur = (result && result.duration_ms !== undefined)
@@ -806,8 +853,12 @@
         if (!isCurrent(gen)) return;
         const file = new File([new Uint8Array(buf)], ex.label, { type: 'application/wasm' });
         if (key === 'us_new' && currentFile) {
+          if (file.size > MAX_WASM_BYTES) {
+            setStatus('err', 'file too large');
+            showCandidateError(tooLargeMessage(file.size));
+            return;
+          }
           candidateFile = file;
-          candidateBytes = new Uint8Array(buf);
           candidateName.textContent = file.name;
           compareFiles(gen);
         } else {
@@ -826,9 +877,7 @@
   function loadUrl(url) {
     const gen = beginSelection();
     currentFile = null;
-    currentBytes = null;
     candidateFile = null;
-    candidateBytes = null;
     candidateInput.value = '';
     fileInput.value = '';
     candidateName.textContent = 'No candidate loaded';
@@ -874,9 +923,7 @@
     beginSelection();
     setExampleParam(null);
     currentFile = null;
-    currentBytes = null;
     candidateFile = null;
-    candidateBytes = null;
     candidateName.textContent = 'No candidate loaded';
     clearInspection();
     inspected = false;
@@ -912,15 +959,14 @@
     // Clear the previous verdict now, not in compareFiles: while the new
     // candidate is still being read, the export must not carry its verdict.
     lastVerdict = null;
+    if (file.size > MAX_WASM_BYTES) {
+      setStatus('err', 'file too large');
+      showCandidateError(tooLargeMessage(file.size));
+      return;
+    }
     candidateFile = file;
     candidateName.textContent = file.name;
-    file.arrayBuffer().then((buf) => {
-      if (!isCurrent(gen)) return;
-      candidateBytes = new Uint8Array(buf);
-      compareFiles(gen);
-    }).catch((err) => {
-      if (isCurrent(gen)) showError(String(err && err.message ? err.message : err));
-    });
+    compareFiles(gen);
   });
 
   ['dragenter', 'dragover'].forEach((evt) =>
