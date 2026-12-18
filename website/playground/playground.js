@@ -6,11 +6,9 @@
  *   - render the structured result returned by the Rust inspector
  *   - reset / re-upload
  *
- * The uploaded bytes exist only as a Uint8Array on this thread; they are
- * transferred into the worker, inspected there, and never sent anywhere.
- * The only network requests the app makes are for its own static assets
- * (this page, the CSS, the worker, the bundled sdkt WASM runtime, and the
- * bundled example contracts in examples/).
+ * Contract bytes selected from disk or fetched directly from a user-provided
+ * URL exist only on this thread; they are transferred into the worker for
+ * inspection and are never uploaded anywhere.
  */
 'use strict';
 
@@ -20,6 +18,8 @@
   const $ = (id) => document.getElementById(id);
   const dropzone = $('dropzone');
   const fileInput = $('fileInput');
+  const urlForm = $('urlForm');
+  const urlInput = $('urlInput');
   const candidateInput = $('candidateInput');
   const candidateName = $('candidateName');
   const filebar = $('filebar');
@@ -38,13 +38,26 @@
 
   const REQUEST_TIMEOUT_MS = 30000;  // 30 seconds — timeout for worker requests
 
+  // Maximum contract size accepted for inspection. Soroban contracts are
+  // far smaller than this on-chain; 16 MiB leaves generous headroom for
+  // unstripped builds while keeping a dropped artifact from cloning
+  // hundreds of megabytes into the worker and freezing the page.
+  const MAX_WASM_BYTES = 16 * 1024 * 1024;
+
   let nextId = 1;
   const pending = new Map();
+  // Only File references are retained: posted byte buffers are transferred
+  // to the worker (detached here), so bytes are re-read from the File
+  // whenever they are needed again (retry, diff).
   let currentFile = null;
-  let currentBytes = null;
   let candidateFile = null;
-  let candidateBytes = null;
   let inspected = false;
+  // Last successful inspection, kept for report export (issue #514). Cleared
+  // whenever a new selection starts, inspection fails, or the page resets, so
+  // an export can never describe a file that is no longer on screen.
+  let lastInspection = null;  // { data, fileName }
+  let lastVerdict = null;     // upgrade-safety verdict for lastInspection
+  let sdktVersion = null;     // reported by the worker (boot / ping)
 
   // Monotonic selection generation. Every user selection (upload or example)
   // claims a fresh token; any async work that resolves under a stale token is
@@ -71,6 +84,11 @@
     return (bytes / 1048576).toFixed(2) + ' MiB';
   }
 
+  function tooLargeMessage(size) {
+    return 'File is too large: ' + fmtSize(size) + ' exceeds the playground limit of ' +
+      fmtSize(MAX_WASM_BYTES) + '. Choose a smaller .wasm file.';
+  }
+
   function setStatus(kind, text) {
     status.className = 'status';
     if (kind) status.classList.add(kind);
@@ -83,10 +101,17 @@
     }
   }
 
+  function clearInspection() {
+    lastInspection = null;
+    lastVerdict = null;
+  }
+
   function showError(msg) {
     errorMsg.textContent = msg;
     errorBox.hidden = false;
     results.classList.add('hidden');
+    results.innerHTML = '';
+    clearInspection();
     inspected = false;
   }
 
@@ -94,6 +119,22 @@
 
   function beginSelection() { return ++selection; }
   function isCurrent(gen) { return gen === selection; }
+
+  // Deep link for bundled examples (?example=us_old): only the example key
+  // ever goes in the URL — never contract bytes or inspection payloads.
+  // No-op where location/history are unavailable (e.g. stub-DOM tests), and
+  // a replaceState failure (e.g. file://) must not break loading.
+  function setExampleParam(key) {
+    const loc = globalThis.location;
+    const hist = globalThis.history;
+    if (!loc || !hist || typeof hist.replaceState !== 'function') return;
+    try {
+      const url = new URL(loc.href);
+      if (key) url.searchParams.set('example', key);
+      else url.searchParams.delete('example');
+      hist.replaceState(null, '', url);
+    } catch { /* deep-linking is cosmetic; loading must not fail */ }
+  }
 
   function post(msg) {
     return new Promise((resolve, reject) => {
@@ -114,7 +155,15 @@
       }, REQUEST_TIMEOUT_MS);
       
       pending.set(id, { resolve: resolve_, reject: reject_ });
-      worker.postMessage(Object.assign({ id }, msg));
+      // Transfer (do not clone) each posted Uint8Array's buffer: ownership
+      // moves to the worker and the sender's buffer is detached, so the
+      // main thread never holds a second copy of the contract bytes.
+      const transfer = [];
+      for (const key of ['bytes', 'oldBytes', 'newBytes']) {
+        const value = msg[key];
+        if (value instanceof Uint8Array) transfer.push(value.buffer);
+      }
+      worker.postMessage(Object.assign({ id }, msg), transfer);
     });
   }
 
@@ -130,6 +179,113 @@
       }).catch(() => { b.textContent = 'copy'; });
     });
     return b;
+  }
+
+  /* ---------- report export (issue #514) ---------- */
+
+  const GENERATED_BY = 'Soroban DevKit Web Playground';
+
+  // The worker payload verbatim, plus exactly three markers. No field is
+  // re-derived or re-formatted and the export adds no timestamp of its own.
+  function exportObject() {
+    if (!lastInspection) return null;
+    return Object.assign({}, lastInspection.data, {
+      file_name: lastInspection.fileName,
+      sdkt_version: sdktVersion || 'unknown',
+      generated_by: GENERATED_BY,
+    });
+  }
+
+  function exportJsonText() {
+    const obj = exportObject();
+    return obj ? JSON.stringify(obj, null, 2) + '\n' : null;
+  }
+
+  // Contract/file names are untrusted text in a Markdown document: keep them
+  // on one line and unable to break out of their code span.
+  function mdText(value) {
+    return String(value).replace(/[`\r\n]+/g, ' ').trim() || '?';
+  }
+
+  function markdownSummary() {
+    if (!lastInspection) return null;
+    const data = lastInspection.data;
+    const meta = data.metadata || {};
+    const spec = data.spec || {};
+    const lines = [
+      '# Soroban contract inspection',
+      '',
+      '- File: `' + mdText(lastInspection.fileName) + '`',
+      '- SHA-256: `' + mdText(meta.hash || 'unknown') + '`',
+      '- Size: ' + (typeof meta.size_bytes === 'number'
+        ? fmtSize(meta.size_bytes) + ' (' + meta.size_bytes + ' bytes)' : 'unknown'),
+      '- sdkt version: ' + (sdktVersion || 'unknown'),
+    ];
+    if (meta.version !== undefined && meta.version !== null) lines.push('- WASM version: ' + meta.version);
+    if (lastVerdict) {
+      lines.push('- Upgrade verdict: ' + (lastVerdict.compatible ? 'compatible' : 'breaking') +
+        ' (' + (lastVerdict.breaking_changes || []).length + ' breaking, ' +
+        (lastVerdict.non_breaking_changes || []).length + ' non-breaking changes)');
+    }
+    const group = (title, items) => {
+      lines.push('', '## ' + title + ' (' + items.length + ')', '');
+      if (!items.length) lines.push('- none');
+      items.forEach((item) => lines.push('- `' + mdText(item.name || '?') + '`'));
+    };
+    group('Functions', spec.functions || []);
+    group('Custom types', spec.custom_types || []);
+    group('Events', spec.events || []);
+    lines.push('', 'Generated by ' + GENERATED_BY + '.', '');
+    return lines.join('\n');
+  }
+
+  function downloadJson() {
+    const text = exportJsonText();
+    if (text === null) throw new Error('no inspection to export');
+    const base = lastInspection.fileName.replace(/\.[^.]*$/, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[.-]+|[.-]+$/g, '') || 'contract';
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = base + '-inspection.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // Same feedback pattern as copyBtn: confirm in place, then restore the label.
+  function exportBtn(label, doneLabel, action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'export-btn';
+    b.textContent = label;
+    b.addEventListener('click', () => {
+      Promise.resolve().then(action).then(() => {
+        b.textContent = doneLabel;
+        setTimeout(() => { b.textContent = label; }, 1200);
+      }).catch(() => { b.textContent = label; });
+    });
+    return b;
+  }
+
+  // Rendered only from render(), i.e. only after a successful inspection;
+  // reset/error/new-selection clear the results area, removing the buttons.
+  function exportBar() {
+    const bar = document.createElement('div');
+    bar.className = 'export-bar';
+    bar.appendChild(exportBtn('Download JSON', 'downloaded', downloadJson));
+    bar.appendChild(exportBtn('Copy JSON', 'copied', () => {
+      const text = exportJsonText();
+      if (text === null) throw new Error('no inspection to export');
+      return navigator.clipboard.writeText(text);
+    }));
+    bar.appendChild(exportBtn('Copy Markdown summary', 'copied', () => {
+      const text = markdownSummary();
+      if (text === null) throw new Error('no inspection to export');
+      return navigator.clipboard.writeText(text);
+    }));
+    return bar;
   }
 
   /* ---------- rendering ---------- */
@@ -343,6 +499,9 @@
   function render(data) {
     results.innerHTML = '';
     clearError();
+    lastInspection = { data, fileName: currentFile ? currentFile.name : 'contract.wasm' };
+    lastVerdict = null;
+    results.appendChild(exportBar());
 
     const meta = data.metadata || {};
     const spec = data.spec || null;
@@ -519,6 +678,7 @@
   }
 
   function renderUpgrade(verdict) {
+    lastVerdict = verdict || null;
     const previous = results.querySelector('[data-upgrade-safety]');
     if (previous) previous.remove();
     const sec = section('Upgrade Safety', verdict ? (verdict.compatible ? 'compatible' : 'breaking') : 'waiting');
@@ -556,27 +716,41 @@
   }
 
   function compareFiles(gen) {
-    if (!currentBytes || !candidateBytes) return;
+    if (!currentFile || !candidateFile) return;
+    lastVerdict = null;
     setStatus('loading', 'comparing…');
-    post({ type: 'diff', oldBytes: currentBytes, newBytes: candidateBytes }).then((verdict) => {
-      if (!isCurrent(gen)) return;
-      renderUpgrade(verdict);
-      setStatus('ok', verdict.compatible ? 'upgrade is compatible' : 'breaking changes detected');
-    }).catch((err) => {
-      if (!isCurrent(gen)) return;
-      const errMsg = String(err && err.message ? err.message : err);
-      const isTimeout = errMsg.includes('timed out');
-      setStatus('err', isTimeout ? 'comparison timed out' : 'comparison failed');
-      renderUpgrade(null);
-      const sec = results.querySelector('[data-upgrade-safety]');
-      if (sec) {
-        if (isTimeout) {
-          sec.appendChild(kvTable([['Error', errMsg + '. The comparison timed out; the file may be too large or complex. Reload and try again.']]));
-        } else {
-          sec.appendChild(kvTable([['Error', errMsg]]));
+    // Both buffers were detached when first posted, so re-read the bytes
+    // from the retained Files and transfer the fresh buffers.
+    Promise.all([currentFile.arrayBuffer(), candidateFile.arrayBuffer()])
+      .then(([oldBuf, newBuf]) => {
+        if (!isCurrent(gen)) return null;
+        if (oldBuf.byteLength > MAX_WASM_BYTES) throw new Error(tooLargeMessage(oldBuf.byteLength));
+        if (newBuf.byteLength > MAX_WASM_BYTES) throw new Error(tooLargeMessage(newBuf.byteLength));
+        return post({
+          type: 'diff',
+          oldBytes: new Uint8Array(oldBuf),
+          newBytes: new Uint8Array(newBuf),
+        });
+      })
+      .then((verdict) => {
+        if (!verdict || !isCurrent(gen)) return;
+        renderUpgrade(verdict);
+        setStatus('ok', verdict.compatible ? 'upgrade is compatible' : 'breaking changes detected');
+      }).catch((err) => {
+        if (!isCurrent(gen)) return;
+        const errMsg = String(err && err.message ? err.message : err);
+        const isTimeout = errMsg.includes('timed out');
+        setStatus('err', isTimeout ? 'comparison timed out' : 'comparison failed');
+        renderUpgrade(null);
+        const sec = results.querySelector('[data-upgrade-safety]');
+        if (sec) {
+          if (isTimeout) {
+            sec.appendChild(kvTable([['Error', errMsg + '. The comparison timed out; the file may be too large or complex. Reload and try again.']]));
+          } else {
+            sec.appendChild(kvTable([['Error', errMsg]]));
+          }
         }
-      }
-    });
+      });
   }
 
   /* ---------- file flow ---------- */
@@ -585,12 +759,18 @@
     if (!file) return;
     // A call without a token (direct upload path) claims a fresh selection.
     const g = gen !== undefined ? gen : beginSelection();
+    // A direct upload replaces any deep-linked example, so the URL must not
+    // keep claiming that example is on screen.
+    if (gen === undefined) setExampleParam(null);
     // Extension + content validation happens in inspect() after read; the
     // picker is restricted to .wasm already, but drops can bypass that.
+    if (file.size > MAX_WASM_BYTES) {
+      setStatus('err', 'file too large');
+      showError(tooLargeMessage(file.size));
+      return;
+    }
     currentFile = file;
-    currentBytes = null;
     candidateFile = null;
-    candidateBytes = null;
     candidateInput.value = '';
     candidateName.textContent = 'No candidate loaded';
     filebar.hidden = false;
@@ -598,6 +778,8 @@
     fmeta.textContent = fmtSize(file.size) + ' · ' + (file.type || 'application/octet-stream');
     clearError();
     results.classList.add('hidden');
+    results.innerHTML = '';
+    clearInspection();
     inspected = false;
     setStatus('loading', 'inspecting…');
     inspectFile(file, g);
@@ -605,9 +787,11 @@
 
   function inspectFile(file, gen) {
     file.arrayBuffer().then((buf) => {
-      const bytes = new Uint8Array(buf);
-      currentBytes = bytes;
-      return post({ type: 'inspect', bytes });
+      if (!isCurrent(gen)) return;
+      if (buf.byteLength > MAX_WASM_BYTES) throw new Error(tooLargeMessage(buf.byteLength));
+      // Transferred by post(): this thread's buffer detaches, and a retry
+      // re-reads the retained File instead of touching a detached buffer.
+      return post({ type: 'inspect', bytes: new Uint8Array(buf) });
     }).then((result) => {
       if (!isCurrent(gen)) return;
       const dur = (result && result.duration_ms !== undefined)
@@ -631,10 +815,24 @@
   }
 
   function loadExample(key) {
+    // Own-key check: inherited names (?example=constructor) are not examples
+    // and are ignored silently, like any unknown deep-link value.
+    if (!Object.prototype.hasOwnProperty.call(EXAMPLES, key)) return;
     const ex = EXAMPLES[key];
-    if (!ex) return;
+    setExampleParam(key);
     // Claim the selection slot now so a later click invalidates this fetch.
     const gen = beginSelection();
+    if (key === 'us_new' && currentFile) {
+      // Candidate example: the previous verdict no longer describes the
+      // candidate being loaded, so it must leave the export immediately.
+      lastVerdict = null;
+    } else {
+      // Base example: the previous report must not stay exportable while
+      // the new base is still loading.
+      clearInspection();
+      results.classList.add('hidden');
+      results.innerHTML = '';
+    }
     setStatus('loading', 'loading example…');
     fetch(ex.asset, { cache: 'force-cache' })
       .then((res) => {
@@ -645,8 +843,8 @@
         if (!isCurrent(gen)) return;
         const file = new File([new Uint8Array(buf)], ex.label, { type: 'application/wasm' });
         if (key === 'us_new' && currentFile) {
+          if (file.size > MAX_WASM_BYTES) throw new Error(tooLargeMessage(file.size));
           candidateFile = file;
-          candidateBytes = new Uint8Array(buf);
           candidateName.textContent = file.name;
           compareFiles(gen);
         } else {
@@ -662,19 +860,64 @@
       });
   }
 
+  function loadUrl(url) {
+    const gen = beginSelection();
+    currentFile = null;
+    candidateFile = null;
+    candidateInput.value = '';
+    fileInput.value = '';
+    candidateName.textContent = 'No candidate loaded';
+    filebar.hidden = true;
+    results.classList.add('hidden');
+    results.innerHTML = '';
+    clearInspection();
+    inspected = false;
+    clearError();
+
+    if (!url) {
+      setStatus('err', 'URL required');
+      showError('Enter a URL to load a WASM contract.');
+      return;
+    }
+
+    // A user-supplied URL is not the deep-linked example; clear the param.
+    setExampleParam(null);
+    setStatus('loading', 'loading URL…');
+    fetch(url).catch((err) => {
+      throw new Error('Fetch failed (' + (err && err.message ? err.message : err) +
+        '). The host must allow cross-origin reads (CORS).');
+    }).then((res) => {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.arrayBuffer();
+    }).then((buf) => {
+      if (!isCurrent(gen)) return;
+      const bytes = new Uint8Array(buf);
+      if (!bytes.length) throw new Error('The response was empty.');
+      const fileName = url.split(/[?#]/, 1)[0].split('/').pop() || 'contract.wasm';
+      const file = new File([bytes], fileName + ' (from URL)', { type: 'application/wasm' });
+      acceptFile(file, gen);
+    }).catch((err) => {
+      if (!isCurrent(gen)) return;
+      setStatus('err', 'URL load failed');
+      showError('Could not load the contract URL (' +
+        (err && err.message ? err.message : err) + ').');
+    });
+  }
+
   function reset() {
     // Invalidate any in-flight fetch/inspection so it cannot re-render after reset.
     beginSelection();
+    setExampleParam(null);
     currentFile = null;
-    currentBytes = null;
     candidateFile = null;
-    candidateBytes = null;
     candidateName.textContent = 'No candidate loaded';
+    clearInspection();
     inspected = false;
     fileInput.value = '';
     candidateInput.value = '';
     filebar.hidden = true;
     results.classList.add('hidden');
+    results.innerHTML = '';
     clearError();
     setStatus('', '');
     dropzone.focus();
@@ -686,6 +929,11 @@
     if (fileInput.files && fileInput.files[0]) acceptFile(fileInput.files[0]);
   });
 
+  urlForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    loadUrl(urlInput.value.trim());
+  });
+
   candidateInput.addEventListener('change', () => {
     const file = candidateInput.files && candidateInput.files[0];
     if (!file || !currentFile) {
@@ -694,15 +942,17 @@
       return;
     }
     const gen = beginSelection();
+    // Clear the previous verdict now, not in compareFiles: while the new
+    // candidate is still being read, the export must not carry its verdict.
+    lastVerdict = null;
+    if (file.size > MAX_WASM_BYTES) {
+      setStatus('err', 'file too large');
+      showError(tooLargeMessage(file.size));
+      return;
+    }
     candidateFile = file;
     candidateName.textContent = file.name;
-    file.arrayBuffer().then((buf) => {
-      if (!isCurrent(gen)) return;
-      candidateBytes = new Uint8Array(buf);
-      compareFiles(gen);
-    }).catch((err) => {
-      if (isCurrent(gen)) showError(String(err && err.message ? err.message : err));
-    });
+    compareFiles(gen);
   });
 
   ['dragenter', 'dragover'].forEach((evt) =>
@@ -737,6 +987,7 @@
     const id = msg.id;
     if (id === 'boot') {
       if (msg.ok) {
+        if (msg.payload && msg.payload.version) sdktVersion = msg.payload.version;
         modeChip.textContent = 'Local analysis — no RPC required';
       } else {
         // WASM runtime failed to load; keep the UI usable with a clear note.
@@ -766,5 +1017,14 @@
   /* ---------- init ---------- */
 
   // Warm up WASM in the background so the first inspect is fast.
-  post({ type: 'ping' }).catch(() => {});
+  post({ type: 'ping' }).then((payload) => {
+    if (payload && payload.version) sdktVersion = payload.version;
+  }).catch(() => {});
+
+  // Deep link: ?example=us_old loads that bundled example without a click.
+  // Missing or unknown values load nothing and show no error (loadExample
+  // validates the key against EXAMPLES).
+  const deepLinkExample =
+    new URLSearchParams(globalThis.location?.search || '').get('example');
+  if (deepLinkExample) loadExample(deepLinkExample);
 })();
