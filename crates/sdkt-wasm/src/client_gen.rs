@@ -101,6 +101,86 @@ fn struct_ident(fn_name: &str) -> String {
     out
 }
 
+/// Deterministic FNV-1a hash of a function name, as 16 lowercase hex digits.
+///
+/// Used only to disambiguate generated type names that would otherwise
+/// collide. Not cryptographic — the suffix only needs to be stable for a
+/// given function name across runs and platforms.
+fn fn_name_hash(fn_name: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in fn_name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Assign a unique `(struct, output alias)` type-name pair per function.
+///
+/// The first function (in spec order) to claim a name keeps the plain
+/// [`struct_ident`] name, so specs without collisions — and the first
+/// function of a colliding group — generate exactly what they did before.
+/// A later function whose struct name (or output alias) is already taken,
+/// e.g. `do__a` after `do_a` (both `DoACall`) or `my_call` after `my`
+/// (both `MyOutput`), gets `H<hash>` inserted before the `Call`/`Output`
+/// suffix, where `<hash>` is [`fn_name_hash`] of its real function name:
+/// `DoAH<hash>Call` / `DoAH<hash>Output`. Only the name that actually
+/// collided is rewritten, and the suffix keeps the generated type names
+/// upper-camel-case so the output stays warning-free. Should the hashed
+/// name itself be taken (duplicate function names, a hash collision, or a
+/// function whose plain name matches it), a deterministic `N2`, `N3`, …
+/// counter is appended until the pair is unique; a later function whose
+/// plain name was claimed this way is disambiguated in turn.
+fn unique_type_names(supported: &[&ContractFunction]) -> Vec<(String, String)> {
+    let mut used_structs: Vec<String> = Vec::with_capacity(supported.len());
+    let mut used_aliases: Vec<String> = Vec::with_capacity(supported.len());
+    let mut names = Vec::with_capacity(supported.len());
+
+    for f in supported {
+        let base_struct = struct_ident(&f.name);
+        let stem = base_struct.trim_end_matches("Call").to_string();
+        let base_alias = format!("{stem}Output");
+        let struct_taken = used_structs.contains(&base_struct);
+        let alias_taken = used_aliases.contains(&base_alias);
+
+        let (struct_name, alias_name) = if !struct_taken && !alias_taken {
+            (base_struct, base_alias)
+        } else {
+            let hash = fn_name_hash(&f.name);
+            let mut attempt = 1usize;
+            loop {
+                let suffix = if attempt == 1 {
+                    format!("H{hash}")
+                } else {
+                    format!("H{hash}N{attempt}")
+                };
+                let candidate_struct = if struct_taken {
+                    format!("{stem}{suffix}Call")
+                } else {
+                    base_struct.clone()
+                };
+                let candidate_alias = if alias_taken {
+                    format!("{stem}{suffix}Output")
+                } else {
+                    base_alias.clone()
+                };
+                if !used_structs.contains(&candidate_struct)
+                    && !used_aliases.contains(&candidate_alias)
+                {
+                    break (candidate_struct, candidate_alias);
+                }
+                attempt += 1;
+            }
+        };
+
+        used_structs.push(struct_name.clone());
+        used_aliases.push(alias_name.clone());
+        names.push((struct_name, alias_name));
+    }
+
+    names
+}
+
 /// Validate a function against the supported subset.
 fn check_supported(f: &ContractFunction) -> Result<(), ClientGenError> {
     for p in &f.parameters {
@@ -204,14 +284,13 @@ pub fn generate_client_with_options(
     }
     out.push_str("]\n}\n\n");
 
-    for f in &supported {
-        let struct_name = struct_ident(&f.name);
+    let type_names = unique_type_names(&supported);
+    for (f, (struct_name, alias_name)) in supported.iter().zip(&type_names) {
         let out_ty = f
             .outputs
             .first()
             .map(|o| map_scalar(o).unwrap_or("()"))
             .unwrap_or("()");
-        let alias_name = format!("{}Output", struct_name.trim_end_matches("Call"));
 
         if !f.doc.trim().is_empty() {
             let _ = writeln!(out, "/// {} — {}", f.name, f.doc.trim().replace('\n', " "));
@@ -582,5 +661,204 @@ mod tests {
         let code = generate_client_with_options(&spec, &opts).unwrap();
 
         assert!(code.contains("&[\"first\", \"second\", \"third\"]"));
+    }
+
+    fn struct_names(code: &str) -> Vec<&str> {
+        code.lines()
+            .filter_map(|line| line.strip_prefix("pub struct "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect()
+    }
+
+    #[test]
+    fn colliding_separator_names_get_distinct_type_names() {
+        // `do_a` and `do__a` both Pascal-case to `DoACall` (issue #325).
+        let spec = spec_of(vec![
+            func(
+                "do_a",
+                vec![param("x", "u32", "primitive")],
+                vec![ty("u32", "primitive")],
+            ),
+            func(
+                "do__a",
+                vec![param("x", "u32", "primitive")],
+                vec![ty("u32", "primitive")],
+            ),
+        ]);
+        let code = generate_client(&spec).unwrap();
+
+        // First in spec order keeps the plain name; the colliding function
+        // gets the deterministic FNV-1a suffix of its real name (`do__a`).
+        assert_eq!(
+            struct_names(&code),
+            vec!["DoACall", "DoAHc5328daa9aaef1f1Call"]
+        );
+        assert!(code.contains("pub type DoAOutput = u32;"));
+        assert!(code.contains("pub type DoAHc5328daa9aaef1f1Output = u32;"));
+        assert_eq!(code.matches("pub struct DoACall {").count(), 1);
+
+        // `NAME` and `args()` still carry the real function names.
+        assert!(code.contains("pub const NAME: &'static str = \"do_a\";"));
+        assert!(code.contains("pub const NAME: &'static str = \"do__a\";"));
+        assert!(code.contains("for `sdkt call <contract-id> do__a [args...]`."));
+        assert_eq!(
+            code.matches("format!(\"u32:{}\", self.x.to_string())")
+                .count(),
+            2
+        );
+        assert!(code.contains("&[\"do_a\", \"do__a\"]"));
+
+        // Deterministic: the same spec yields byte-identical output.
+        assert_eq!(code, generate_client(&spec).unwrap());
+    }
+
+    #[test]
+    fn colliding_case_and_separator_names_are_all_distinct() {
+        let spec = spec_of(vec![
+            func("do_a", vec![], vec![]),
+            func("DO_A", vec![], vec![]),
+            func("do__a", vec![], vec![]),
+        ]);
+        let code = generate_client(&spec).unwrap();
+        let names = struct_names(&code);
+        assert_eq!(names.len(), 3);
+        let mut distinct = names.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            3,
+            "struct names must be distinct: {names:?}"
+        );
+        assert_eq!(names[0], "DoACall", "first function keeps the plain name");
+        assert!(code.contains("pub const NAME: &'static str = \"DO_A\";"));
+    }
+
+    #[test]
+    fn colliding_output_alias_is_disambiguated_without_renaming_struct() {
+        // `my` and `my_call` have distinct structs (`MyCall`, `MyCallCall`)
+        // but both derive the alias `MyOutput`.
+        let spec = spec_of(vec![
+            func("my", vec![], vec![ty("u32", "primitive")]),
+            func("my_call", vec![], vec![ty("u32", "primitive")]),
+        ]);
+        let code = generate_client(&spec).unwrap();
+        assert_eq!(struct_names(&code), vec!["MyCall", "MyCallCall"]);
+        assert!(code.contains("pub type MyOutput = u32;"));
+        assert!(code.contains("pub type MyHcd5c19a7109dcb24Output = u32;"));
+    }
+
+    #[test]
+    fn non_colliding_output_is_byte_identical_to_before() {
+        // Golden output captured from the generator before the collision
+        // fix (#325): specs without collisions must not churn.
+        let spec = spec_of(vec![
+            func(
+                "transfer",
+                vec![param("x", "u32", "primitive")],
+                vec![ty("u32", "primitive")],
+            ),
+            func(
+                "balance_of",
+                vec![param("x", "u32", "primitive")],
+                vec![ty("u32", "primitive")],
+            ),
+        ]);
+        let expected = r#"// Generated by `sdkt generate client`. Do not edit by hand.
+//
+// Each `*Call` struct encodes one contract function as `TYPE:VALUE`
+// argument strings accepted by `sdkt call` and `sdkt invoke`.
+
+/// Names of all generated contract calls, in spec order.
+pub fn contract_functions() -> &'static [&'static str] {
+    &["transfer", "balance_of"]
+}
+
+/// Typed call builder for `transfer`.
+pub struct TransferCall {
+    pub x: u32,
+}
+#[allow(dead_code)]
+impl TransferCall {
+    /// Contract function name.
+    pub const NAME: &'static str = "transfer";
+    /// Encode this call as `TYPE:VALUE` argument strings
+    /// for `sdkt call <contract-id> transfer [args...]`.
+    pub fn args(&self) -> Vec<String> {
+        vec![
+            format!("u32:{}", self.x.to_string()),
+        ]
+    }
+}
+/// Expected return type of `transfer`.
+pub type TransferOutput = u32;
+
+/// Typed call builder for `balance_of`.
+pub struct BalanceOfCall {
+    pub x: u32,
+}
+#[allow(dead_code)]
+impl BalanceOfCall {
+    /// Contract function name.
+    pub const NAME: &'static str = "balance_of";
+    /// Encode this call as `TYPE:VALUE` argument strings
+    /// for `sdkt call <contract-id> balance_of [args...]`.
+    pub fn args(&self) -> Vec<String> {
+        vec![
+            format!("u32:{}", self.x.to_string()),
+        ]
+    }
+}
+/// Expected return type of `balance_of`.
+pub type BalanceOfOutput = u32;
+
+"#;
+        assert_eq!(generate_client(&spec).unwrap(), expected);
+    }
+
+    #[test]
+    fn generated_client_for_colliding_spec_compiles_with_rustc() {
+        let spec = spec_of(vec![
+            func(
+                "do_a",
+                vec![param("x", "u32", "primitive")],
+                vec![ty("u32", "primitive")],
+            ),
+            func(
+                "do__a",
+                vec![param("x", "u32", "primitive")],
+                vec![ty("u32", "primitive")],
+            ),
+        ]);
+        let code = generate_client(&spec).unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("sdkt-client-gen-colliding-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client_rs = dir.join("client.rs");
+        std::fs::write(&client_rs, &code).unwrap();
+
+        let output = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2021",
+                "--crate-type",
+                "lib",
+                "--emit",
+                "metadata",
+                "-D",
+                "warnings",
+            ])
+            .arg(&client_rs)
+            .arg("--out-dir")
+            .arg(&dir)
+            .output()
+            .expect("failed to run rustc");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "generated client for a colliding spec must compile:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
