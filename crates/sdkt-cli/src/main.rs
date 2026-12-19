@@ -742,6 +742,26 @@ enum Commands {
         #[command(flatten)]
         net: NetworkArgs,
     },
+    /// Run a scripted multi-step invocation scenario from a TOML file
+    Run {
+        /// Path to the TOML scenario file
+        #[arg(value_name = "SCENARIO.toml")]
+        scenario: PathBuf,
+        /// Validate the scenario and simulate every step without submitting transactions
+        #[arg(long)]
+        dry_run: bool,
+        /// Output format (pretty or json)
+        #[arg(short, long, default_value = "pretty")]
+        format: String,
+        /// Timeout in seconds while waiting for invoke settlement (only without no_wait)
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Polling interval in seconds while waiting for invoke settlement (only without no_wait)
+        #[arg(long, default_value_t = 1)]
+        interval: u64,
+        #[command(flatten)]
+        net: NetworkArgs,
+    },
     /// Generate or inspect the project lock file (`sdkt.lock`)
     Lock {
         #[command(subcommand)]
@@ -13316,6 +13336,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Run {
+            scenario,
+            dry_run,
+            format,
+            timeout,
+            interval,
+            net,
+        } => match commands::run::run_scenario(scenario, dry_run, &format, timeout, interval, &net)
+            .await
+        {
+            Ok(_) => {}
+            Err(commands::run::RunCliError::StepFailed {
+                step_id: _,
+                message,
+                report: _,
+            }) => {
+                eprintln!("Error: {message}");
+                process::exit(1);
+            }
+            Err(commands::run::RunCliError::Usage(message)) => {
+                eprintln!("Error: {message}");
+                process::exit(2);
+            }
+        },
         Commands::Lock { action } => match action {
             LockCommand::Generate { format } => {
                 let fmt = parse_format_str(&format);
@@ -15543,7 +15587,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             } => match commands::fuzz::run_replay(&artifact, &wasm, &format) {
                 Ok(true) => {}
                 Ok(false) => process::exit(1),
-                Err(e) => {
+                Err(commands::fuzz::ReplayCliError::Runtime(e)) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+                Err(commands::fuzz::ReplayCliError::Usage(e)) => {
                     eprintln!("Error: {e}");
                     process::exit(2);
                 }

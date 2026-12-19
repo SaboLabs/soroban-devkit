@@ -87,6 +87,12 @@ pub struct CampaignEvidence {
     /// Tool package version that produced the campaign evidence.
     #[serde(default = "unknown_producer")]
     pub version: String,
+    /// Declared expectation function names that were evaluated during the campaign.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evaluated_expectations: Vec<String>,
+    /// Declared expectation function names that were skipped (with reasons).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_expectations: Vec<crate::finding::SkippedFunction>,
 }
 
 /// One finding as evidence: identity + reason + artifact reference.
@@ -102,6 +108,9 @@ pub struct FindingEvidence {
     pub artifact_hash: String,
     /// True when minimization preserved the finding.
     pub minimized: bool,
+    /// Deterministic minimization trace (each accepted reduction step).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reductions: Vec<crate::artifact::ReductionSnapshot>,
 }
 
 impl CampaignEvidence {
@@ -138,6 +147,16 @@ impl CampaignEvidence {
                     .cloned()
                     .unwrap_or_default(),
                 minimized: f.minimization.attempted && f.minimization.preserved,
+                reductions: f
+                    .minimization
+                    .reductions
+                    .iter()
+                    .map(|r| crate::artifact::ReductionSnapshot {
+                        kind: r.kind.clone(),
+                        detail: r.detail.clone(),
+                        complexity_after: r.complexity_after,
+                    })
+                    .collect(),
             })
             .collect();
 
@@ -156,6 +175,8 @@ impl CampaignEvidence {
             schema_version: CAMPAIGN_EVIDENCE_SCHEMA_VERSION,
             tool: "sdkt".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            evaluated_expectations: result.evaluated_expectations.clone(),
+            skipped_expectations: result.skipped_expectations.clone(),
         }
     }
 

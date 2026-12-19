@@ -764,6 +764,7 @@ fn campaign_summary_reports_counts() {
         expected_errors: vec![],
         findings: vec![],
         skipped_functions: vec![],
+        ..Default::default()
     };
     let summary = sdkt_fuzz::campaign::summarize(&result);
     assert_eq!(

@@ -159,6 +159,10 @@ pub struct CampaignResult {
     pub skipped_functions: Vec<SkippedFunction>,
     /// Cases actually executed.
     pub executed: usize,
+    /// Declared expectation function names that were evaluated in at least one case.
+    pub evaluated_expectations: Vec<String>,
+    /// Declared expectation function names that could not be evaluated.
+    pub skipped_expectations: Vec<SkippedFunction>,
 }
 
 impl CampaignResult {
@@ -377,9 +381,13 @@ fn run_campaign_inner(
         ..Default::default()
     };
     let mut artifacts: Vec<FindingArtifact> = Vec::new();
+    let mut evaluated_set = std::collections::BTreeSet::new();
 
     for case_number in 0..input.cases {
         let function = functions[case_number % functions.len()].clone();
+        if expectations.contains_key(&function) {
+            evaluated_set.insert(function.clone());
+        }
         let PlannedCase {
             case_id,
             is_sequence,
@@ -508,6 +516,41 @@ fn run_campaign_inner(
             "campaign executed 0 cases".to_string(),
         ));
     }
+
+    let (_, all_skipped) = crate::finding::selectable(&input.spec);
+    let mut evaluated_expectations: Vec<String> = Vec::new();
+    let mut skipped_expectations: Vec<SkippedFunction> = Vec::new();
+    for fn_name in expectations.keys() {
+        if evaluated_set.contains(fn_name) {
+            evaluated_expectations.push(fn_name.clone());
+        } else {
+            let reason = all_skipped
+                .iter()
+                .find(|s| &s.function == fn_name)
+                .map(|s| s.reason.clone())
+                .unwrap_or_else(|| {
+                    if input.function.as_deref().is_some_and(|f| f != fn_name) {
+                        "excluded by --function filter".to_string()
+                    } else {
+                        "not reached within case budget".to_string()
+                    }
+                });
+            let skip = SkippedFunction {
+                function: fn_name.clone(),
+                reason,
+            };
+            if !result
+                .skipped_functions
+                .iter()
+                .any(|s| s.function == skip.function)
+            {
+                result.skipped_functions.push(skip.clone());
+            }
+            skipped_expectations.push(skip);
+        }
+    }
+    result.evaluated_expectations = evaluated_expectations;
+    result.skipped_expectations = skipped_expectations;
 
     Ok((result, artifacts))
 }
