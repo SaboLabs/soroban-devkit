@@ -451,7 +451,12 @@
         ul.className = 'params spec-members';
         members.forEach((m) => {
           const li = document.createElement('li');
-          li.textContent = m.name || '?';
+          // Same "name: type" treatment as function parameters. A union
+          // tuple case carries one type per element; void/enum cases carry
+          // none and stay name-only.
+          const memberTypes = (m.types || []).map((ty) => ty.name || '?');
+          li.textContent = (m.name || '?') +
+            (memberTypes.length ? ': ' + memberTypes.join(', ') : '');
           if (m.doc) li.title = m.doc;
           ul.appendChild(li);
         });
@@ -470,6 +475,35 @@
     events.forEach((ev) => {
       const item = specItem(ev.name);
       if (ev.doc) item.appendChild(specDoc(ev.doc));
+      const prefixTopics = ev.prefix_topics || [];
+      const params = ev.params || [];
+      // Detail rows only when the event declares topics/parameters, so a
+      // bare event renders exactly as before (no empty rows); the data
+      // format rides along with that detail when present.
+      if (prefixTopics.length || params.length) {
+        const dl = document.createElement('dl');
+        dl.className = 'params';
+        if (prefixTopics.length) {
+          dl.appendChild(paramRow('prefix topics', prefixTopics.join(', '), false));
+        }
+        params.forEach((p) => {
+          dl.appendChild(paramRow(
+            p.name || '?',
+            ((p.type_ && p.type_.name) || '?') +
+              (p.location ? ' (' + p.location + ')' : ''),
+            false
+          ));
+          if (p.doc) {
+            const d = specDoc(p.doc);
+            d.classList.add('param-doc');
+            dl.appendChild(d);
+          }
+        });
+        if (ev.data_format) {
+          dl.appendChild(paramRow('data format', ev.data_format, false));
+        }
+        item.appendChild(dl);
+      }
       list.appendChild(markIfBare(item));
     });
     g.appendChild(list);
