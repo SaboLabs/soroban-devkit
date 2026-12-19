@@ -55,6 +55,7 @@ impl Token {
                         s.fn_name
                     ),
                     location: Some(s.fn_name.clone()),
+                    line: s.start_line,
                 });
             }
         }
@@ -109,6 +110,7 @@ impl Vault {
                         s.fn_name
                     ),
                     location: Some(s.fn_name.clone()),
+                    line: s.start_line,
                 });
             }
         }
@@ -176,6 +178,7 @@ impl Token {
                         s.fn_name
                     ),
                     location: Some(s.fn_name.clone()),
+                    line: s.start_line,
                 });
             }
         }
@@ -247,6 +250,7 @@ impl Token {
                         s.fn_name
                     ),
                     location: Some(s.fn_name.clone()),
+                    line: s.start_line,
                 });
             }
         }
@@ -308,6 +312,7 @@ impl Registry {
                             name, s.fn_name, count
                         ),
                         location: Some(format!("{}:{}", s.fn_name, name)),
+                        line: s.start_line,
                     });
                 }
             }
@@ -364,6 +369,7 @@ impl Fees {
                         scan.fn_name
                     ),
                     location: Some(scan.fn_name.clone()),
+                    line: scan.start_line,
                 });
             }
         }
@@ -478,6 +484,7 @@ impl Vault {
                         scan.fn_name
                     ),
                     location: Some(scan.fn_name.clone()),
+                    line: scan.start_line,
                 });
             }
         }
@@ -506,6 +513,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -528,6 +536,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -550,6 +559,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -572,6 +582,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -594,6 +605,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth002.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -616,6 +628,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth002.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -638,6 +651,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth002.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -660,6 +674,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth003.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -682,6 +697,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth003.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -704,6 +720,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth003.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -726,6 +743,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth003.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -751,6 +769,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Move001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -776,6 +795,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Move001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -798,6 +818,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Move001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -819,6 +840,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth004.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -841,6 +863,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth004.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -863,6 +886,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth004.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -887,6 +911,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth004.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -909,6 +934,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Auth004.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -931,6 +957,7 @@ mod tests {
             state_writes: 1,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Cei001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -953,6 +980,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Cei001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -975,6 +1003,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Cei001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -997,6 +1026,7 @@ mod tests {
             state_writes: 0,
             is_entrypoint: true,
             returns_value: false,
+            start_line: None,
         }];
         let mut rep = AuditReport::default();
         Cei001.check(&scans, &crate::audit::AuditContext { spec: None }, &mut rep);
@@ -1022,6 +1052,7 @@ mod tests {
             state_writes: writes,
             is_entrypoint: entry,
             returns_value: returns,
+            start_line: None,
         }
     }
 

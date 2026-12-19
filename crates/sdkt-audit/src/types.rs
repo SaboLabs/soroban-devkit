@@ -49,6 +49,12 @@ pub struct Finding {
     pub file: Option<String>,
     /// Optional human-readable location (function name, or `fn:binding`).
     pub location: Option<String>,
+    /// 1-based start line of the flagged function, when known (built-in
+    /// scanner findings). Serialized only when present so existing JSON
+    /// consumers and fixtures are unaffected; absent in old JSON parses as
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 /// Aggregate counts by severity.
@@ -82,5 +88,43 @@ impl AuditReport {
     /// True when no findings were produced.
     pub fn is_clean(&self) -> bool {
         self.findings.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(line: Option<usize>) -> Finding {
+        Finding {
+            rule_id: "AUTH-001".to_string(),
+            severity: Severity::Critical,
+            message: "msg".to_string(),
+            file: None,
+            location: Some("mint".to_string()),
+            line,
+        }
+    }
+
+    #[test]
+    fn finding_without_line_omits_line_field_in_json() {
+        let json = serde_json::to_string(&finding(None)).unwrap();
+        assert!(!json.contains("\"line\""), "no line key expected: {json}");
+    }
+
+    #[test]
+    fn finding_with_line_serializes_line_field() {
+        let json = serde_json::to_string(&finding(Some(7))).unwrap();
+        assert!(json.contains("\"line\":7"), "line field expected: {json}");
+    }
+
+    #[test]
+    fn legacy_finding_json_without_line_still_parses() {
+        // Shape emitted before the line field existed.
+        let legacy =
+            r#"{"rule_id":"AUTH-001","severity":"critical","message":"msg","location":"mint"}"#;
+        let parsed: Finding = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.line, None);
+        assert_eq!(parsed.location.as_deref(), Some("mint"));
     }
 }

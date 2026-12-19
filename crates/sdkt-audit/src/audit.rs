@@ -111,6 +111,11 @@ pub struct FnScan {
     /// read-only accessor.
     #[serde(default)]
     pub returns_value: bool,
+    /// 1-based start line of the function signature in the audited source,
+    /// from the `syn` span. `None` when unknown (e.g. scans constructed by
+    /// plugin authors or deserialized from older payloads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
 }
 
 impl FnScan {
@@ -126,6 +131,7 @@ impl FnScan {
             state_writes: 0,
             is_entrypoint: false,
             returns_value: false,
+            start_line: None,
         }
     }
 
@@ -559,6 +565,11 @@ fn signature_returns_value(sig: &syn::Signature) -> bool {
 /// Build a `FnScan` for one function signature + body.
 fn fn_scan(sig: &syn::Signature, block: &syn::Block) -> FnScan {
     let mut scan = FnScan::new(sig.ident.to_string());
+    // Start line of the signature (`fn` keyword span). Requires
+    // proc-macro2's `span-locations` feature (enabled in this crate's
+    // Cargo.toml); without it every span reports line 1.
+    let line = sig.fn_token.span.start().line;
+    scan.start_line = (line > 0).then_some(line);
     scan.returns_value = signature_returns_value(sig);
     for input in &sig.inputs {
         if let FnArg::Typed(pt) = input {
@@ -713,6 +724,7 @@ mod tests {
                     severity: Severity::Info,
                     message: "stub fired".into(),
                     location: None,
+                    line: None,
                 });
             }
         }
@@ -1133,5 +1145,29 @@ mod tests {
         assert_rule(&Auth002);
         assert_rule(&Auth003);
         assert_rule(&Move001);
+    }
+
+    #[test]
+    fn scanner_records_function_start_line() {
+        // `mint` signature is on line 5, `helper` on line 7 (1-based).
+        let src =
+            "// header\n\n#[contractimpl]\nimpl Vault {\n    pub fn mint() {}\n}\nfn helper() {}\n";
+        let scans = scan_all_functions_str(src).unwrap();
+        let mint = scans.iter().find(|s| s.fn_name == "Vault::mint").unwrap();
+        assert_eq!(mint.start_line, Some(5), "mint starts on line 5");
+        let helper = scans.iter().find(|s| s.fn_name == "helper").unwrap();
+        assert_eq!(helper.start_line, Some(7), "helper starts on line 7");
+    }
+
+    #[test]
+    fn builtin_finding_carries_scanned_start_line() {
+        let src = "\n\npub fn mint_token() {}\n";
+        let rep = report_for(src);
+        let f = rep
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "AUTH-001")
+            .unwrap();
+        assert_eq!(f.line, Some(3), "mint_token starts on line 3");
     }
 }

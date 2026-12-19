@@ -16,10 +16,13 @@
 //! | `Finding.message`     | `result.message.text`                              |
 //! | audited file path     | `result.locations[].physicalLocation.artifactLocation.uri` |
 //! | `Finding.location`    | `result.message.text` suffix (best-effort)         |
+//! | `Finding.line`        | `result.locations[].physicalLocation.region.startLine` |
 //!
-//! Line/column information is not emitted today (the engine reports free-form
-//! function names, not source spans). Adding structured line info is a
-//! deliberate follow-up tracked separately.
+//! When a finding carries a line (built-in scanner findings record the
+//! flagged function's start line), the result's `physicalLocation` gains a
+//! `region` with `startLine` so code-scanning consumers can annotate the
+//! function. Findings without a line keep the file-only location exactly as
+//! before (no `region` key). Column/end-line info is not emitted.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -99,6 +102,23 @@ pub struct SarifLocation {
 #[serde(rename_all = "camelCase")]
 pub struct SarifPhysicalLocation {
     pub artifact_location: SarifArtifactLocation,
+    /// Present only when the finding carries a known start line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<SarifRegion>,
+}
+
+/// SARIF `region` object: the flagged function's start line (1-based).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SarifRegion {
+    pub start_line: usize,
+}
+
+/// Region for a finding, or `None` when it has no (valid) line.
+fn region_for(f: &Finding) -> Option<SarifRegion> {
+    f.line
+        .filter(|&line| line > 0)
+        .map(|start_line| SarifRegion { start_line })
 }
 
 #[derive(Debug, Serialize)]
@@ -412,6 +432,7 @@ fn finding_to_result(f: &Finding, source_file: &str) -> SarifResult {
         locations: vec![SarifLocation {
             physical_location: SarifPhysicalLocation {
                 artifact_location: SarifArtifactLocation { uri, uri_base_id },
+                region: region_for(f),
             },
         }],
     }
@@ -445,6 +466,7 @@ fn finding_to_result_for_file(f: &Finding) -> SarifResult {
         locations: vec![SarifLocation {
             physical_location: SarifPhysicalLocation {
                 artifact_location: SarifArtifactLocation { uri, uri_base_id },
+                region: region_for(f),
             },
         }],
     }
@@ -478,6 +500,7 @@ mod tests {
             message: msg.to_string(),
             file: None,
             location: loc.map(str::to_string),
+            line: None,
         }
     }
 
@@ -661,6 +684,7 @@ mod tests {
             message: "msg a".to_string(),
             file: Some("a.rs".to_string()),
             location: None,
+            line: None,
         });
         report.add(Finding {
             rule_id: "AUTH-003".to_string(),
@@ -668,6 +692,7 @@ mod tests {
             message: "msg b".to_string(),
             file: Some("b.rs".to_string()),
             location: None,
+            line: None,
         });
 
         let log = to_sarif_multi_file(&report, "2.5.0", &make_rules());
@@ -950,5 +975,72 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["$schema"], SARIF_SCHEMA);
         assert_eq!(v["version"], "2.1.0");
+    }
+
+    // ── Region / startLine (#504) ─────────────────────────────────────────
+
+    fn finding_with_line(line: Option<usize>, file: Option<&str>) -> Finding {
+        Finding {
+            rule_id: "AUTH-001".to_string(),
+            severity: Severity::Critical,
+            message: "Missing require_auth".to_string(),
+            file: file.map(str::to_string),
+            location: Some("mint_token".to_string()),
+            line,
+        }
+    }
+
+    #[test]
+    fn single_file_result_carries_region_start_line() {
+        let mut report = AuditReport::default();
+        report.add(finding_with_line(Some(12), None));
+        let json = report_to_sarif_string(&report, "src/lib.rs", "2.5.0", &make_rules()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let physical = &v["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(physical["artifactLocation"]["uri"], "src/lib.rs");
+        assert_eq!(physical["region"]["startLine"], 12);
+    }
+
+    #[test]
+    fn multi_file_result_carries_region_start_line_per_file() {
+        let mut report = AuditReport::default();
+        report.add(finding_with_line(Some(3), Some("a.rs")));
+        report.add(finding_with_line(Some(40), Some("b.rs")));
+        let json = report_to_sarif_string_multi_file(&report, "2.5.0", &make_rules()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let results = v["runs"][0]["results"].as_array().unwrap();
+        let by_uri: Vec<(&str, u64)> = results
+            .iter()
+            .map(|r| {
+                let physical = &r["locations"][0]["physicalLocation"];
+                (
+                    physical["artifactLocation"]["uri"].as_str().unwrap(),
+                    physical["region"]["startLine"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert!(by_uri.contains(&("a.rs", 3)), "a.rs line 3: {by_uri:?}");
+        assert!(by_uri.contains(&("b.rs", 40)), "b.rs line 40: {by_uri:?}");
+    }
+
+    #[test]
+    fn finding_without_line_serializes_without_region() {
+        let mut report = AuditReport::default();
+        report.add(finding_with_line(None, None));
+        let json = report_to_sarif_string(&report, "src/lib.rs", "2.5.0", &make_rules()).unwrap();
+        assert!(!json.contains("\"region\""), "no region key: {json}");
+        let json_multi =
+            report_to_sarif_string_multi_file(&report, "2.5.0", &make_rules()).unwrap();
+        assert!(
+            !json_multi.contains("\"region\""),
+            "no region key (multi-file): {json_multi}"
+        );
+        // unknown.rs fallback still applies for file-less multi-file findings.
+        let v: serde_json::Value = serde_json::from_str(&json_multi).unwrap();
+        assert_eq!(
+            v["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+                ["uri"],
+            "unknown.rs"
+        );
     }
 }
