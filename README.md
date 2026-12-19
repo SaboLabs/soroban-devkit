@@ -211,11 +211,16 @@ combined.
    the executable checksum before running it (PowerShell):
 
    ```powershell
-   Expand-Archive -Path sdkt-x86_64-pc-windows-msvc.zip -DestinationPath .
-   $expected = (Get-Content .\sdkt.sha256 -Raw).Trim().Split(' ')[0]
-   $actual = (Get-FileHash .\sdkt.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-   if ($actual -ne $expected) { throw "sdkt.exe SHA-256 mismatch" }
-   .\sdkt.exe --version
+   $dest = Join-Path $env:TEMP "sdkt-install"
+   New-Item -ItemType Directory -Force -Path $dest | Out-Null
+   Expand-Archive -Path sdkt-x86_64-pc-windows-msvc.zip -DestinationPath $dest -Force -ErrorAction Stop
+   $expected = (Get-Content (Join-Path $dest "sdkt.sha256") -Raw).Trim().Split(' ')[0]
+   $actual = (Get-FileHash (Join-Path $dest "sdkt.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+   if ($actual -ne $expected) {
+       throw "sdkt.exe SHA-256 mismatch: expected $expected, got $actual"
+   } else {
+       & (Join-Path $dest "sdkt.exe") --version
+   }
    ```
 
    Add the folder containing `sdkt.exe` to your `PATH` (System Properties →
