@@ -1486,6 +1486,10 @@ Finding artifacts are written to `--artifact-dir` as JSON files following the na
 - `classification` — the finding type: `Pass`, `ExpectedError`, `ReturnMismatch`, `UnexpectedError`, etc.
 - `minimized` — whether the case was minimized
 - `complexity` — case complexity before and after minimization
+- `minimization.reductions` — per-step minimization trace (also surfaced in `fuzz campaign` pretty/JSON output and `fuzz replay` output), where each entry has:
+  - `kind` — reduction family (`step`, `arg`, or `env`)
+  - `detail` — human-readable description of the accepted reduction
+  - `complexity_after` — case complexity after this reduction was applied
 - `observation` — structured error/return data for replay
 - `auth_per_step` — authorization entries for each step in a multi-step sequence (if applicable)
 
@@ -1526,8 +1530,8 @@ sdkt fuzz replay ./sdkt-fuzz-artifacts/contract-increment-case0042.json \
 | Exit code | Verdict | Meaning |
 |-----------|---------|---------|
 | `0` | `REPRODUCED` | The artifact reproduced: same input, same result, finding verified |
-| `1` | `MISMATCH` | The artifact did not reproduce: result differs from expected |
-| `2` | Usage error | Invalid artifact or WASM path |
+| `1` | `MISMATCH` / Failure | The artifact did not reproduce, or an input/runtime failure occurred (missing/malformed artifact, unsupported schema, unknown reason code, WASM mismatch) |
+| `2` | Usage error | Invalid command-line flags or arguments (e.g. unknown flag, invalid `--format`) |
 
 **Determinism:**
 

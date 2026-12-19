@@ -118,6 +118,7 @@ mod tests {
             reason_code: reason_code.to_string(),
             artifact_hash: hash.to_string(),
             minimized: false,
+            reductions: Vec::new(),
         }
     }
 
@@ -140,6 +141,8 @@ mod tests {
             schema_version: crate::CAMPAIGN_EVIDENCE_SCHEMA_VERSION,
             tool: "sdkt".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            evaluated_expectations: Vec::new(),
+            skipped_expectations: Vec::new(),
         }
     }
 

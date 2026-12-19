@@ -8,9 +8,11 @@
 //!
 //! - `0` — campaign completed with no findings (or replay reproduced);
 //! - `1` — actual `Classification::Finding` findings exist (campaign), or
-//!   replay did **not** reproduce the recorded finding;
-//! - `2` — usage / input error: bad flags, unreadable files, invalid
-//!   artifact, or a WASM whose SHA-256 does not match the artifact.
+//!   replay did **not** reproduce the recorded finding / encountered an
+//!   input or runtime failure (missing/malformed artifact, unsupported
+//!   schema, unknown reason code, WASM mismatch);
+//! - `2` — usage error: bad flags or invalid `--format` (plus unreadable
+//!   campaign inputs).
 //!
 //! Exit `1` is the only path that means "findings were produced".
 
@@ -406,19 +408,45 @@ fn print_plan(plan: &sdkt_fuzz::CampaignPlan, fmt: &FuzzFormat) {
     }
 }
 
+/// Error class for `sdkt fuzz replay` so the CLI can distinguish genuine
+/// usage errors (exit `2`) from input/runtime failures (exit `1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayCliError {
+    Usage(String),
+    Runtime(String),
+}
+
+impl std::fmt::Display for ReplayCliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReplayCliError::Usage(msg) | ReplayCliError::Runtime(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Replay one artifact and render the verdict.
 ///
-/// `Ok(true)` = reproduced; `Ok(false)` = valid inputs but the replay
-/// mismatched; `Err(_)` = invalid artifact/WASM (usage/input error).
-pub fn run_replay(artifact: &str, wasm: &str, format: &str) -> Result<bool, String> {
-    let fmt = parse_format(format)
-        .ok_or_else(|| format!("invalid format '{format}' (expected pretty, json, or jsonl)"))?;
+/// `Ok(true)` = reproduced (exit 0); `Ok(false)` = valid inputs but the replay
+/// mismatched (exit 1); `Err(ReplayCliError::Runtime(_))` = input/runtime
+/// failure (exit 1); `Err(ReplayCliError::Usage(_))` = CLI usage error (exit 2).
+pub fn run_replay(artifact: &str, wasm: &str, format: &str) -> Result<bool, ReplayCliError> {
+    let fmt = parse_format(format).ok_or_else(|| {
+        ReplayCliError::Usage(format!(
+            "invalid format '{format}' (expected pretty, json, or jsonl)"
+        ))
+    })?;
     let options = ReplayOptions {
         artifact: std::path::PathBuf::from(artifact),
         wasm: std::path::PathBuf::from(wasm),
     };
-    let outcome = sdkt_fuzz::run_replay(&options).map_err(|e| e.to_string())?;
-    print_replay(&outcome, &fmt);
+    let outcome = sdkt_fuzz::run_replay(&options)
+        .map_err(|e| ReplayCliError::Runtime(e.to_string()))?;
+    let artifact_doc = sdkt_fuzz::load_artifact(std::path::Path::new(artifact)).ok();
+    print_replay(
+        &outcome,
+        artifact_doc.as_ref().map(|a| &a.minimization),
+        &fmt,
+    );
     Ok(outcome.is_reproduced())
 }
 
@@ -554,11 +582,33 @@ fn print_report(report: &sdkt_fuzz::FuzzReport, fmt: &FuzzFormat) {
 }
 
 /// Render a replay verdict.
-fn print_replay(outcome: &sdkt_fuzz::ReplayOutcome, fmt: &FuzzFormat) {
+fn print_replay(
+    outcome: &sdkt_fuzz::ReplayOutcome,
+    minimization: Option<&sdkt_fuzz::artifact::MinimizationSnapshot>,
+    fmt: &FuzzFormat,
+) {
     match fmt {
-        FuzzFormat::Pretty => println!("{}", sdkt_fuzz::replay_line(outcome)),
+        FuzzFormat::Pretty => {
+            println!("{}", sdkt_fuzz::replay_line(outcome));
+            if let Some(min) = minimization {
+                if !min.reductions.is_empty() {
+                    println!(
+                        "minimization trace ({} steps, complexity {} -> {}):",
+                        min.reductions.len(),
+                        min.original_complexity,
+                        min.minimized_complexity,
+                    );
+                    for r in &min.reductions {
+                        println!(
+                            "  - [{}] {} (complexity_after={})",
+                            r.kind, r.detail, r.complexity_after
+                        );
+                    }
+                }
+            }
+        }
         FuzzFormat::Json | FuzzFormat::Jsonl => {
-            let json = replay_json_value(outcome);
+            let json = replay_json_value(outcome, minimization);
             println!(
                 "{}",
                 serde_json::to_string(&json).expect("replay view serializes")
@@ -567,7 +617,10 @@ fn print_replay(outcome: &sdkt_fuzz::ReplayOutcome, fmt: &FuzzFormat) {
     }
 }
 
-fn replay_json_value(outcome: &sdkt_fuzz::ReplayOutcome) -> serde_json::Value {
+fn replay_json_value(
+    outcome: &sdkt_fuzz::ReplayOutcome,
+    minimization: Option<&sdkt_fuzz::artifact::MinimizationSnapshot>,
+) -> serde_json::Value {
     use sdkt_fuzz::ReplayOutcome::{Mismatch, Reproduced};
     let mut v = serde_json::json!({
         "canonical_hash": outcome.canonical_hash(),
@@ -595,6 +648,15 @@ fn replay_json_value(outcome: &sdkt_fuzz::ReplayOutcome) -> serde_json::Value {
             v["artifact_hash"] = serde_json::json!(artifact_hash);
             v["observation_hash"] = serde_json::json!(observation_hash);
         }
+    }
+    if let Some(min) = minimization {
+        v["minimization"] = serde_json::json!({
+            "attempted": min.attempted,
+            "original_complexity": min.original_complexity,
+            "minimized_complexity": min.minimized_complexity,
+            "preserved": min.preserved,
+            "reductions": min.reductions,
+        });
     }
     v
 }

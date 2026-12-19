@@ -304,6 +304,7 @@ fn cli_replay_format_json_prints_parseable_verdict() {
     assert_eq!(verdict["result"], "reproduced");
     assert_eq!(verdict["reason_code"], "RETURN_MISMATCH");
     assert!(verdict["canonical_hash"].is_string());
+    assert!(verdict["minimization"]["reductions"].is_array());
 }
 
 #[test]
@@ -355,7 +356,7 @@ fn cli_replay_bad_format_is_usage_error() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Replay with the wrong WASM: invalid input, exit 2 (never a finding)
+// 5. Replay input/runtime failures: exit 1 (never usage error 2)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -394,12 +395,12 @@ fn cli_replay_wrong_wasm_is_invalid_input() {
     ])
     .assert()
     .failure()
-    .code(2)
+    .code(1)
     .stderr(predicate::str::contains("wasm hash mismatch"));
 }
 
 // ---------------------------------------------------------------------------
-// 6. Replay of a malformed artifact: invalid input, exit 2
+// 6. Replay of a malformed artifact / missing / bad schema / bad reason: exit 1
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -416,8 +417,78 @@ fn cli_replay_malformed_artifact_is_invalid_input() {
     ])
     .assert()
     .failure()
-    .code(2)
+    .code(1)
     .stderr(predicate::str::contains("artifact"));
+}
+
+#[test]
+fn cli_replay_missing_artifact_is_exit_one() {
+    fuzz(&[
+        "replay",
+        "/nonexistent/no_such_artifact.json",
+        "--wasm",
+        &fixture("us_new.wasm"),
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .stderr(predicate::str::contains("artifact JSON could not be parsed"));
+}
+
+#[test]
+fn cli_replay_unsupported_schema_and_unknown_reason_and_mismatch_exit_one() {
+    let artifact_path = produce_artifact("replay-input-failures", "29");
+    let raw = std::fs::read_to_string(&artifact_path).expect("read artifact");
+    let base: Value = serde_json::from_str(&raw).expect("parse artifact json");
+    let dir = temp_dir("replay-input-variants");
+
+    // 1. Unsupported schema_version -> exit 1.
+    let mut bad_schema = base.clone();
+    bad_schema["schema_version"] = serde_json::json!(999);
+    let schema_path = dir.join("bad-schema.json");
+    std::fs::write(&schema_path, serde_json::to_vec(&bad_schema).unwrap()).unwrap();
+    fuzz(&[
+        "replay",
+        schema_path.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .stderr(predicate::str::contains("unsupported artifact schema_version"));
+
+    // 2. Unknown reason_code -> exit 1.
+    let mut bad_reason = base.clone();
+    bad_reason["reason_code"] = serde_json::json!("BOGUS");
+    let reason_path = dir.join("bad-reason.json");
+    std::fs::write(&reason_path, serde_json::to_vec(&bad_reason).unwrap()).unwrap();
+    fuzz(&[
+        "replay",
+        reason_path.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .stderr(predicate::str::contains("unknown reason_code"));
+
+    // 3. Tampered expected reason -> MISMATCH verdict -> exit 1.
+    let mut tampered = base;
+    tampered["reason_code"] = serde_json::json!("UNEXPECTED_ERROR");
+    let tampered_path = dir.join("tampered.json");
+    std::fs::write(&tampered_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    fuzz(&[
+        "replay",
+        tampered_path.to_str().unwrap(),
+        "--wasm",
+        &fixture("us_new.wasm"),
+    ])
+    .assert()
+    .failure()
+    .code(1)
+    .stdout(predicate::str::contains("MISMATCH"));
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +732,7 @@ fn compare_evidence_file(
                     reason_code: reason_code.to_string(),
                     artifact_hash: artifact_hash.to_string(),
                     minimized: false,
+                    reductions: Vec::new(),
                 },
             )
             .collect(),
@@ -672,6 +744,8 @@ fn compare_evidence_file(
         schema_version: sdkt_fuzz::CAMPAIGN_EVIDENCE_SCHEMA_VERSION,
         tool: "sdkt".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        evaluated_expectations: Vec::new(),
+        skipped_expectations: Vec::new(),
     };
     let path = dir.join(name);
     std::fs::write(&path, serde_json::to_string_pretty(&evidence).unwrap()).unwrap();
@@ -1431,4 +1505,58 @@ unknown_field = true
         .code(2)
         .stderr(predicate::str::contains("other.wasm"))
         .stderr(predicate::str::contains(&wasm));
+}
+
+#[test]
+fn cli_campaign_unknown_expect_function_is_usage_error_and_valid_records_applied() {
+    let out_err = temp_dir("expect-unknown");
+    fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "2",
+        "--expect-error",
+        "does_not_exist:Auth:6",
+        "--artifact-dir",
+        out_err.to_str().unwrap(),
+    ])
+    .assert()
+    .failure()
+    .code(2)
+    .stderr(predicate::str::contains("does_not_exist:Auth:6"));
+
+    let out_succ = temp_dir("expect-unknown-success");
+    fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "2",
+        "--expect-success",
+        "does_not_exist",
+        "--artifact-dir",
+        out_succ.to_str().unwrap(),
+    ])
+    .assert()
+    .failure()
+    .code(2)
+    .stderr(predicate::str::contains("does_not_exist"));
+
+    let out_ok = temp_dir("expect-applied");
+    let output = fuzz_campaign(&[
+        &fixture("us_new.wasm"),
+        "--cases",
+        "2",
+        "--expect-success",
+        "hello",
+        "--format",
+        "json",
+        "--artifact-dir",
+        out_ok.to_str().unwrap(),
+    ])
+    .assert()
+    .success()
+    .code(0)
+    .get_output()
+    .stdout
+    .clone();
+    let json: Value = serde_json::from_slice(&output).expect("valid campaign json");
+    assert_eq!(json["evaluated_expectations"], serde_json::json!(["hello"]));
 }

@@ -125,12 +125,38 @@ impl FuzzReport {
                 f.reason_code.name(),
                 f.minimization.minimized_complexity
             ));
+            if !f.minimization.reductions.is_empty() {
+                out.push_str(&format!(
+                    "  minimization trace ({} steps, complexity {} -> {}):\n",
+                    f.minimization.reductions.len(),
+                    f.minimization.original_complexity,
+                    f.minimization.minimized_complexity,
+                ));
+                for r in &f.minimization.reductions {
+                    out.push_str(&format!(
+                        "    - [{}] {} (complexity_after={})\n",
+                        r.kind, r.detail, r.complexity_after
+                    ));
+                }
+            }
         }
         for (name, hash) in &self.artifacts {
             out.push_str(&format!("artifact {name} canonical_hash={hash}\n"));
         }
         for (hash, status) in &self.replay {
             out.push_str(&format!("replay {hash} {:?}\n", status_kind(status)));
+        }
+        for s in &self.result.skipped_functions {
+            out.push_str(&format!("skipped {} ({})\n", s.function, s.reason));
+        }
+        for fn_name in &self.result.evaluated_expectations {
+            out.push_str(&format!("expectation applied: {fn_name}\n"));
+        }
+        for s in &self.result.skipped_expectations {
+            out.push_str(&format!(
+                "expectation skipped: {} ({})\n",
+                s.function, s.reason
+            ));
         }
         out.push_str(&format!(
             "evidence: completed={} findings={} minimized={} replayed={} deterministic={}\n",
@@ -163,6 +189,11 @@ impl FuzzReport {
                 "mutation_ids": f.identity.mutation_ids,
                 "operators": f.identity.operators,
                 "minimized": f.minimization.attempted && f.minimization.preserved,
+                "reductions": f.minimization.reductions.iter().map(|r| serde_json::json!({
+                    "kind": r.kind,
+                    "detail": r.detail,
+                    "complexity_after": r.complexity_after,
+                })).collect::<Vec<_>>(),
             });
             out.push_str(
                 &serde_json::to_string(&projection)
@@ -208,7 +239,7 @@ pub fn plan_with_sequence(
     sequence: SequenceOptions,
 ) -> Result<CampaignPlan, FuzzError> {
     let (wasm, input) = campaign_input(options, sequence)?;
-    build_expectations(options)?;
+    build_expectations(options, &input.spec)?;
     // Same order as a real run: function/cases checks come before any
     // WASM compilation, so both modes report the same error.
     crate::campaign::validate_plan_inputs(&input)?;
@@ -268,7 +299,7 @@ pub fn run_with_sequence(
     }
     let (wasm, input) = campaign_input(options, sequence)?;
 
-    let expectations = build_expectations(options)?;
+    let expectations = build_expectations(options, &input.spec)?;
     let (result, artifacts) = run_campaign_artifacts(&input, &expectations)?;
 
     // Artifacts: write only actual Classification::Finding findings.
@@ -413,12 +444,20 @@ pub fn expand_seed(seed: u64) -> [u8; 32] {
 /// Parse `--expect-success` / `--expect-error FN:TYPE:CODE` into the
 /// expectations map. Malformed declarations are configuration errors, not
 /// findings.
-fn build_expectations(options: &FuzzRunOptions) -> Result<BTreeMap<String, Expected>, FuzzError> {
+fn build_expectations(
+    options: &FuzzRunOptions,
+    spec: &sdkt_wasm::ContractSpec,
+) -> Result<BTreeMap<String, Expected>, FuzzError> {
     // Run-level opt-in: the RESOURCE_LIMIT rule applies to every
     // expectation built for this run (no per-function granularity).
     let resource_limit_is_finding = options.resource_limit_is_finding;
     let mut map = BTreeMap::new();
     for f in &options.expect_success {
+        if !spec.functions.iter().any(|cf| cf.name == *f) {
+            return Err(FuzzError::InvalidConfig(format!(
+                "--expect-success `{f}`: function `{f}` not present in ContractSpec"
+            )));
+        }
         map.insert(
             f.clone(),
             Expected {
@@ -442,6 +481,11 @@ fn build_expectations(options: &FuzzRunOptions) -> Result<BTreeMap<String, Expec
         let code: u32 = code.parse().map_err(|e| {
             FuzzError::InvalidConfig(format!("--expect-error `{decl}`: bad code: {e}"))
         })?;
+        if !spec.functions.iter().any(|cf| cf.name == function) {
+            return Err(FuzzError::InvalidConfig(format!(
+                "--expect-error `{decl}`: function `{function}` not present in ContractSpec"
+            )));
+        }
         if options.expect_success.iter().any(|name| name == function) {
             return Err(FuzzError::InvalidConfig(format!(
                 "conflicting expectations for function '{function}': declared by both --expect-success and --expect-error"
