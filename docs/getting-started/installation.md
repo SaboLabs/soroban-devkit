@@ -68,21 +68,23 @@ curl -fsSL \
 
 ## Windows
 
-Windows x86_64 is tested in CI, and **`v2.7.0` ships**
-`sdkt-x86_64-pc-windows-msvc.zip`. (The older v2.5.0 Release carried only the
-Linux + macOS tarballs.) On Windows you can also use crates.io or a source
-build.
+The Windows x86_64 ZIP, `sdkt-x86_64-pc-windows-msvc.zip`, first shipped with
+**v2.6.0**. The older v2.5.0 release does not contain a Windows asset. The ZIP
+contains `sdkt.exe` and `sdkt.sha256`; on Windows you can also use crates.io
+or a source build.
 
-### Option A — Prebuilt binary (next tagged release)
+### Option A — Prebuilt binary
 
-1. Open the [Releases](https://github.com/SaboLabs/soroban-devkit/releases)
-   page. If a `sdkt-x86_64-pc-windows-msvc.zip` asset exists for that tag,
-   download it. If not, skip to Option B (`cargo install sdkt-cli`).
+1. Download `sdkt-x86_64-pc-windows-msvc.zip` from the
+   [Releases](https://github.com/SaboLabs/soroban-devkit/releases) page.
 
-2. Extract and run (PowerShell):
+2. Extract, verify the executable checksum, and run (PowerShell):
 
    ```powershell
    Expand-Archive -Path sdkt-x86_64-pc-windows-msvc.zip -DestinationPath .
+   $expected = (Get-Content .\sdkt.sha256 -Raw).Trim().Split(' ')[0]
+   $actual = (Get-FileHash .\sdkt.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+   if ($actual -ne $expected) { throw "sdkt.exe SHA-256 mismatch" }
    .\sdkt.exe --version
    ```
 
