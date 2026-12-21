@@ -21,9 +21,9 @@
       <span style="color:var(--dim);font-weight:400">/ Web Playground</span>
     </a>
     <nav class="nav-links" aria-label="Playground sections">
-      <a href="#main" class="active" aria-current="page">Inspector</a>
+      <a href="#main" id="navInspector" class="active" aria-current="page">Inspector</a>
       <span class="soon" role="link" aria-disabled="true" title="Coming soon — not implemented yet">Analyze</span>
-      <span class="soon" role="link" aria-disabled="true" title="Coming soon — not implemented yet">XDR</span>
+      <a href="#xdr" id="navXdr">XDR</a>
       <a href="#compare" role="link">Diff</a>
       <span class="soon" role="link" aria-disabled="true" title="Coming soon — not implemented yet">Health</span>
       <span class="nav-ver">v2.7.0</span>
@@ -34,6 +34,7 @@
 <main id="main" class="page">
   <div class="wrap">
 
+    <div id="inspectorSection">
     <div class="page-head">
       <div>
         <h1>Contract Inspector</h1>
@@ -111,6 +112,54 @@
 
     <!-- Results -->
     <div class="results hidden" id="results" aria-live="polite"></div>
+    </div>
+
+    <!-- XDR Decoder -->
+    <section id="xdrSection" class="xdr-section" aria-label="XDR Decoder" hidden>
+      <div class="page-head">
+        <div>
+          <h1>XDR Decoder</h1>
+          <p>Decode a base64 or hex Stellar / Soroban XDR payload directly in your browser.</p>
+        </div>
+        <span class="local-chip">Local decoding — bounded depth 500</span>
+      </div>
+
+      <div class="xdr-card">
+        <label class="xdr-label" for="xdrPayload">Base64 or hex XDR payload</label>
+        <textarea id="xdrPayload" class="xdr-textarea" rows="5"
+                  placeholder="Paste base64 or hex XDR (e.g. AAAAAAAAAAIAAAAAAAAABHRlc3Q=)"></textarea>
+
+        <div class="xdr-controls">
+          <div class="xdr-hint-group">
+            <label class="xdr-label" for="xdrTypeHint">Type hint</label>
+            <select id="xdrTypeHint" class="xdr-select">
+              <option value="auto" selected>auto</option>
+              <option value="scval">scval</option>
+              <option value="transactionenvelope">transactionenvelope</option>
+              <option value="transactionresult">transactionresult</option>
+              <option value="transactionmeta">transactionmeta</option>
+              <option value="ledgerkey">ledgerkey</option>
+              <option value="ledgerentry">ledgerentry</option>
+              <option value="contractevent">contractevent</option>
+            </select>
+          </div>
+          <button type="button" id="xdrDecodeBtn" class="dz-btn">Decode XDR</button>
+        </div>
+      </div>
+
+      <div class="error-box" id="xdrErrorBox" hidden role="alert">
+        <div class="err-title">Decode failed</div>
+        <p id="xdrErrorMsg"></p>
+      </div>
+
+      <div class="xdr-output-wrap" id="xdrOutputWrap" hidden>
+        <div class="xdr-output-head">
+          <span>Decoded JSON</span>
+          <span id="xdrCopySlot"></span>
+        </div>
+        <pre class="xdr-output" id="xdrOutput" aria-live="polite"></pre>
+      </div>
+    </section>
 
     <!-- CLI -->
     <section class="cli-note">

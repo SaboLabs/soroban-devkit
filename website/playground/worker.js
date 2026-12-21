@@ -8,7 +8,7 @@
  * inside this worker's WebAssembly instance, and are never transmitted. The
  * only fetch performed is for the playground's own static wasm runtime asset.
  */
-import init, { diff_wasm_result, inspect_wasm, sdkt_version } from './wasm/sdkt_playground.js';
+import init, { decode_xdr, diff_wasm_result, inspect_wasm, sdkt_version } from './wasm/sdkt_playground.js';
 
 let ready = null;
 
@@ -55,6 +55,17 @@ self.onmessage = async (event) => {
         }
         await boot();
         ok(diff_wasm_result(msg.oldBytes, msg.newBytes));
+        break;
+      }
+
+      case 'decode': {
+        if (typeof msg.payload !== 'string') {
+          fail('Invalid input: empty payload');
+          return;
+        }
+        await boot();
+        const typeHint = msg.typeHint && msg.typeHint !== 'auto' ? String(msg.typeHint) : undefined;
+        ok(decode_xdr(msg.payload, typeHint));
         break;
       }
 
