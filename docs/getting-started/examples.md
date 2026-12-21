@@ -12,9 +12,15 @@ reproduce the core workflow without creating `/tmp` files:
 
 ```
 examples/
-  sample_token/src/lib.rs   # minimal Soroban contract (intentionally has an AUTH-001 finding)
+  sample_token/src/lib.rs   # source-only audit fixture (no Cargo.toml; intentionally has an AUTH-001 finding)
   sample_scval.b64          # a valid base64-encoded ScVal for `sdkt decode`
 ```
+
+> **Note:** `examples/sample_token/` is a **source-only** fixture for `sdkt audit`
+> — it intentionally has no `Cargo.toml` and is not a buildable Cargo project
+> (running `cargo build` inside `examples/sample_token/` will fail with a
+> missing-manifest error). For a buildable contract project, use `sdkt init` or
+> see `examples/fuzz_demo/`.
 
 Build `sdkt` first, then run the deterministic smoke test (no network, no
 secrets):

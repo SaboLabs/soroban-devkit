@@ -173,7 +173,7 @@ evidence: completed=true findings=2 minimized=2 replayed=0 <span class="text-[#3
           <h3 class="text-lg font-semibold text-white">sample_token/src/lib.rs</h3>
           <span class="rounded-full border border-accent/30 bg-accent/10 px-2.5 py-0.5 font-mono text-[10px] font-bold text-accent">audit</span>
         </div>
-        <p class="mt-2 text-sm text-slate-400">A minimal Soroban contract. <code class="text-accent">transfer</code> is correctly guarded; <code class="text-accent">admin_action</code> is deliberately unguarded so <code class="text-accent">sdkt audit</code> produces a deterministic AUTH-001 finding. Analyzed as Rust source only — it does not need to be compiled.</p>
+        <p class="mt-2 text-sm text-slate-400">A source-only Soroban contract fixture (no <code class="text-accent">Cargo.toml</code> — not a buildable Cargo project). <code class="text-accent">transfer</code> is correctly guarded; <code class="text-accent">admin_action</code> is deliberately unguarded so <code class="text-accent">sdkt audit</code> produces a deterministic AUTH-001 finding.</p>
         <div class="mt-5 rounded-xl border border-[#0A1A2E] bg-[#010916] px-3.5 py-2.5 font-mono text-[11px] text-slate-400">examples/sample_token/src/lib.rs</div>
       </div>
 

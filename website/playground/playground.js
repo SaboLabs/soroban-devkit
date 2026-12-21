@@ -31,6 +31,18 @@
   const results = $('results');
   const resetBtn = $('resetBtn');
   const modeChip = $('modeChip');
+  const navInspector = $('navInspector');
+  const navXdr = $('navXdr');
+  const inspectorSection = $('inspectorSection');
+  const xdrSection = $('xdrSection');
+  const xdrPayload = $('xdrPayload');
+  const xdrTypeHint = $('xdrTypeHint');
+  const xdrDecodeBtn = $('xdrDecodeBtn');
+  const xdrErrorBox = $('xdrErrorBox');
+  const xdrErrorMsg = $('xdrErrorMsg');
+  const xdrOutputWrap = $('xdrOutputWrap');
+  const xdrOutput = $('xdrOutput');
+  const xdrCopySlot = $('xdrCopySlot');
 
   // Future network capability placeholder. Group 2 (RPC reads) and Group 3
   // (transactions) will plug in here; the local inspector never touches it.
@@ -56,6 +68,7 @@
   // claims a fresh token; any async work that resolves under a stale token is
   // discarded, so an older fetch/inspection can never overwrite a newer one.
   let selection = 0;
+  let xdrRequestGen = 0;
 
   // Bundled example contracts, shipped as static assets next to this page.
   const EXAMPLES = {
@@ -944,9 +957,67 @@
 
   resetBtn.addEventListener('click', reset);
 
+  function switchTab(tab) {
+    const isXdr = tab === 'xdr';
+    if (inspectorSection) inspectorSection.hidden = isXdr;
+    if (xdrSection) xdrSection.hidden = !isXdr;
+    if (navInspector) {
+      navInspector.classList.toggle('active', !isXdr);
+      if (isXdr) navInspector.removeAttribute?.('aria-current');
+      else navInspector.setAttribute('aria-current', 'page');
+    }
+    if (navXdr) {
+      navXdr.classList.toggle('active', isXdr);
+      if (isXdr) navXdr.setAttribute('aria-current', 'page');
+      else navXdr.removeAttribute?.('aria-current');
+    }
+  }
+
+  function decodeXdr() {
+    if (!xdrPayload) return Promise.resolve();
+    const gen = ++xdrRequestGen;
+    const payload = xdrPayload.value || '';
+    const typeHint = xdrTypeHint ? xdrTypeHint.value : 'auto';
+
+    if (xdrErrorBox) xdrErrorBox.hidden = true;
+    if (xdrOutputWrap) xdrOutputWrap.hidden = true;
+
+    return post({ type: 'decode', payload, typeHint }).then((jsonText) => {
+      if (gen !== xdrRequestGen) return;
+      if (xdrOutput) xdrOutput.textContent = jsonText;
+      if (xdrCopySlot) {
+        xdrCopySlot.innerHTML = '';
+        xdrCopySlot.appendChild(copyBtn(jsonText));
+      }
+      if (xdrOutputWrap) xdrOutputWrap.hidden = false;
+    }).catch((err) => {
+      if (gen !== xdrRequestGen) return;
+      if (xdrErrorMsg) xdrErrorMsg.textContent = err && err.message ? err.message : String(err);
+      if (xdrErrorBox) xdrErrorBox.hidden = false;
+    });
+  }
+
   document.querySelectorAll('.example-btn').forEach((btn) => {
     btn.addEventListener('click', () => loadExample(btn.dataset.example));
   });
+
+  if (navInspector) {
+    navInspector.addEventListener('click', (e) => {
+      e.preventDefault();
+      switchTab('inspector');
+    });
+  }
+
+  if (navXdr) {
+    navXdr.addEventListener('click', (e) => {
+      e.preventDefault();
+      switchTab('xdr');
+    });
+  }
+
+  if (xdrDecodeBtn) {
+    xdrDecodeBtn.addEventListener('click', () => { decodeXdr(); });
+  }
 
   /* ---------- worker responses ---------- */
 
@@ -995,4 +1066,5 @@
   const deepLinkExample =
     new URLSearchParams(globalThis.location?.search || '').get('example');
   if (deepLinkExample) loadExample(deepLinkExample);
+  else if (globalThis.location?.hash === '#xdr') switchTab('xdr');
 })();

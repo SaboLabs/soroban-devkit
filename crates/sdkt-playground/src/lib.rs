@@ -19,6 +19,7 @@
 //! ```
 
 use sdkt_wasm::{diff_wasm, parse_contract_spec, parse_metadata, UpgradeVerdict, WasmError};
+use sdkt_xdr::{decode, DecodeError, OutputFormat};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -108,6 +109,17 @@ pub fn sdkt_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// Decode a base64 or hex XDR payload into formatted JSON.
+///
+/// Uses the bounded [`sdkt_xdr::decode`] entry point (default nesting limit
+/// 500) so deeply nested payloads cannot exhaust browser memory.
+#[wasm_bindgen]
+pub fn decode_xdr(payload: &str, type_hint: Option<String>) -> Result<JsValue, JsValue> {
+    let json =
+        decode_xdr_parts(payload, type_hint.as_deref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(JsValue::from_str(&json))
+}
+
 // ---------------------------------------------------------------------------
 // Native test surface (not exported to JS).
 //
@@ -135,6 +147,11 @@ pub fn inspect_parts(bytes: &[u8]) -> Result<InspectionResult, WasmError> {
 pub fn diff_parts(old_bytes: &[u8], new_bytes: &[u8]) -> Result<UpgradeVerdict, WasmError> {
     let diff = diff_wasm(old_bytes, new_bytes)?;
     Ok(UpgradeVerdict::from_diff(&diff))
+}
+
+/// Native-testable counterpart of [`decode_xdr`].
+pub fn decode_xdr_parts(payload: &str, type_hint: Option<&str>) -> Result<String, DecodeError> {
+    decode(payload, type_hint, OutputFormat::Json)
 }
 
 /// Expose the error mapping for tests without requiring a wasm target.
