@@ -1347,6 +1347,9 @@ enum TxAction {
         /// result decoding. Mutually exclusive with `--abi`.
         #[arg(long, value_name = "CONTRACT_ID")]
         abi_contract: Option<String>,
+        /// Decode and display required authorization entries from the simulation
+        #[arg(long)]
+        show_auths: bool,
     },
     /// Submit a transaction envelope to the network, optionally waiting
     Submit {
@@ -1390,6 +1393,9 @@ enum TxAction {
         /// result decoding. Mutually exclusive with `--abi`.
         #[arg(long, value_name = "CONTRACT_ID")]
         abi_contract: Option<String>,
+        /// Decode and display required authorization entries from the simulation
+        #[arg(long)]
+        show_auths: bool,
     },
     /// Build a Soroban transaction envelope XDR
     ///
@@ -9017,6 +9023,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 format,
                 abi,
                 abi_contract,
+                show_auths,
             } => {
                 // `--abi` (local WASM) and `--abi-contract` (on-chain WASM) are
                 // mutually exclusive sources for result decoding.
@@ -9088,6 +9095,19 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 })
                             });
 
+                            // Decode authorization entries if requested via --show-auths
+                            let auth_summaries = if show_auths {
+                                Some(match decode_sim_authorizations(&sim.results) {
+                                    Ok(entries) => entries,
+                                    Err(e) => {
+                                        eprintln!("Error: {e}");
+                                        process::exit(1);
+                                    }
+                                })
+                            } else {
+                                None
+                            };
+
                             if fmt == OutputFormat::Json {
                                 let mut json_obj = serde_json::json!({
                                     "error": sim.error,
@@ -9107,6 +9127,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         "matchedType": decoded.matched_type,
                                         "fields": decoded.fields,
                                     });
+                                }
+
+                                if let Some(auths) = &auth_summaries {
+                                    json_obj["authorizations"] = serde_json::json!(auths);
                                 }
 
                                 println!("{}", serde_json::to_string(&json_obj)?);
@@ -9164,6 +9188,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 if !sim.results.is_empty() {
                                     println!("  Operations: {} results", sim.results.len());
+                                }
+                                if let Some(auths) = &auth_summaries {
+                                    print!("{}", format_sim_authorizations_pretty(auths));
                                 }
                             }
                         }
@@ -17218,4 +17245,168 @@ mod project_health_tests {
         assert!(unknown_err.contains("@vault"));
         assert!(unknown_err.contains("testnet"));
     }
+
+    #[test]
+    fn simulate_auth_summary_renders_source_account_and_address_entries() {
+        use stellar_xdr::{
+            AccountId, ContractId, Hash, InvokeContractArgs, PublicKey, ScAddress, ScSymbol,
+            SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+            SorobanAuthorizedInvocation, SorobanCredentials, Uint256, VecM,
+        };
+
+        let source_entry = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::SourceAccount,
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                    contract_address: ScAddress::Contract(ContractId(Hash([0; 32]))),
+                    function_name: ScSymbol::try_from("hello").unwrap(),
+                    args: VecM::default(),
+                }),
+                sub_invocations: VecM::default(),
+            },
+        };
+
+        let addr_entry = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+                address: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    [0; 32],
+                )))),
+                nonce: 42,
+                signature_expiration_ledger: 1000,
+                signature: stellar_xdr::ScVal::Void,
+            }),
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                    contract_address: ScAddress::Contract(ContractId(Hash([1; 32]))),
+                    function_name: ScSymbol::try_from("transfer").unwrap(),
+                    args: VecM::default(),
+                }),
+                sub_invocations: vec![SorobanAuthorizedInvocation {
+                    function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                        contract_address: ScAddress::Contract(ContractId(Hash([2; 32]))),
+                        function_name: ScSymbol::try_from("approve").unwrap(),
+                        args: VecM::default(),
+                    }),
+                    sub_invocations: VecM::default(),
+                }]
+                .try_into()
+                .unwrap(),
+            },
+        };
+
+        let summaries = vec![
+            summarize_auth_entry(&source_entry),
+            summarize_auth_entry(&addr_entry),
+        ];
+
+        assert_eq!(summaries[0].credential, "source-account");
+        assert_eq!(summaries[0].address, None);
+        assert_eq!(summaries[0].function, "hello");
+        assert_eq!(summaries[0].sub_invocations, 0);
+
+        assert_eq!(summaries[1].credential, "address");
+        assert_eq!(
+            summaries[1].address.as_deref(),
+            Some("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF")
+        );
+        assert_eq!(summaries[1].function, "transfer");
+        assert_eq!(summaries[1].sub_invocations, 1);
+
+        let pretty = format_sim_authorizations_pretty(&summaries);
+        assert!(pretty.contains("Authorizations:"));
+        assert!(pretty.contains("source account"));
+        assert!(pretty.contains("hello"));
+        assert!(pretty.contains("credential=source-account"));
+        assert!(pretty.contains("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"));
+        assert!(pretty.contains("transfer"));
+        assert!(pretty.contains("credential=address"));
+        assert!(pretty.contains("sub_invocations=1"));
+
+        let empty_pretty = format_sim_authorizations_pretty(&[]);
+        assert_eq!(empty_pretty, "  Authorizations: none required\n");
+    }
+}
+
+/// Decoded summary of a `SorobanAuthorizationEntry` returned by `tx simulate --show-auths`.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct SimulatedAuthSummary {
+    address: Option<String>,
+    contract: String,
+    function: String,
+    credential: &'static str,
+    sub_invocations: usize,
+}
+
+fn format_sc_address(addr: &stellar_xdr::ScAddress) -> String {
+    match addr {
+        stellar_xdr::ScAddress::Account(pk) => match &pk.0 {
+            stellar_xdr::PublicKey::PublicKeyTypeEd25519(u) => {
+                stellar_strkey::ed25519::PublicKey(u.0).to_string()
+            }
+        },
+        stellar_xdr::ScAddress::Contract(c) => stellar_strkey::Contract(c.0 .0).to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn summarize_auth_entry(entry: &stellar_xdr::SorobanAuthorizationEntry) -> SimulatedAuthSummary {
+    use stellar_xdr::{SorobanAuthorizedFunction, SorobanCredentials};
+
+    let (credential, address) = match &entry.credentials {
+        SorobanCredentials::SourceAccount => ("source-account", None),
+        SorobanCredentials::Address(creds) => ("address", Some(format_sc_address(&creds.address))),
+    };
+
+    let (contract, function) = match &entry.root_invocation.function {
+        SorobanAuthorizedFunction::ContractFn(args) => (
+            format_sc_address(&args.contract_address),
+            args.function_name.to_utf8_string_lossy(),
+        ),
+        SorobanAuthorizedFunction::CreateContractHostFn(_) => {
+            ("<create-contract>".to_string(), "create_contract".to_string())
+        }
+        SorobanAuthorizedFunction::CreateContractV2HostFn(_) => (
+            "<create-contract-v2>".to_string(),
+            "create_contract_v2".to_string(),
+        ),
+    };
+
+    SimulatedAuthSummary {
+        address,
+        contract,
+        function,
+        credential,
+        sub_invocations: entry.root_invocation.sub_invocations.len(),
+    }
+}
+
+fn decode_sim_authorizations(
+    results: &[sdkt_rpc::SimulateOperationResult],
+) -> Result<Vec<SimulatedAuthSummary>, String> {
+    let mut out = Vec::new();
+    for (op_idx, res) in results.iter().enumerate() {
+        let entries = sdkt_xdr::parse_soroban_authorization_entries(&res.auth).map_err(|e| {
+            format!("Failed to decode authorization entry in operation {op_idx}: {e}")
+        })?;
+        for entry in &entries {
+            out.push(summarize_auth_entry(entry));
+        }
+    }
+    Ok(out)
+}
+
+fn format_sim_authorizations_pretty(auths: &[SimulatedAuthSummary]) -> String {
+    if auths.is_empty() {
+        return "  Authorizations: none required\n".to_string();
+    }
+    let mut out = String::from("  Authorizations:\n");
+    for a in auths {
+        let signer = a.address.as_deref().unwrap_or("source account");
+        out.push_str(&format!(
+            "    - {} | {}::{} | credential={} | sub_invocations={}\n",
+            signer, a.contract, a.function, a.credential, a.sub_invocations
+        ));
+    }
+    out
 }
