@@ -101,6 +101,9 @@ sdkt audit src/lib.rs --rules my-rule
   ```bash
   cargo test --workspace
   ```
+- Runnable library examples under `crates/*/examples/` (such as `sdkt-wasm` and
+  `sdkt-fuzz`) are compiled automatically by `cargo test --workspace` and must
+  stay runnable offline (no RPC, no keys, using committed fixtures).
 - Before claiming a CLI change is done, run the **actual binary** against a
   real fixture in both formats:
   ```bash
