@@ -500,11 +500,12 @@ fn within_depth_artifact_still_decodes_and_replays() {
         let (_, artifacts) = campaign([46u8; 32]);
         let mut art = artifacts[0].clone();
 
-        // A value nested well under the bound still decodes.
+        // A value nested well under the bound still decodes, value intact.
         let shallow = nested_scval(100, ScVal::U32(1));
         art.sequence[0].args_xdr = vec![sdkt_fuzz::artifact::encode_scval_xdr_hex(&shallow)];
         let steps = art.steps().expect("within-depth argument must decode");
         assert_eq!(steps[0].args.len(), 1);
+        assert_eq!(steps[0].args[0], shallow);
 
         // And the untouched artifact still reproduces its finding.
         let art = &artifacts[0];
@@ -514,6 +515,33 @@ fn within_depth_artifact_still_decodes_and_replays() {
             "unmodified artifact must still reproduce: {outcome:?}"
         );
     });
+}
+
+/// The effective boundary in `ScVal::Vec` nesting: `MAX_XDR_DEPTH` (500)
+/// depth units allow 124 nested `Vec` levels and reject 125, calibrated
+/// against `stellar-xdr`'s per-node depth accounting. Runs on the default
+/// test-thread stack: the deepest *accepted* value must not need an
+/// enlarged stack, and rejection happens as soon as the budget is spent.
+#[test]
+fn depth_boundary_accepts_last_level_and_rejects_next() {
+    let (_, artifacts) = campaign([47u8; 32]);
+
+    let mut at_limit = artifacts[0].clone();
+    let deepest = nested_scval(124, ScVal::U32(1));
+    at_limit.sequence[0].args_xdr = vec![sdkt_fuzz::artifact::encode_scval_xdr_hex(&deepest)];
+    let steps = at_limit
+        .steps()
+        .expect("124 nested Vec levels must decode under the 500 depth bound");
+    assert_eq!(steps[0].args[0], deepest);
+
+    let mut over_limit = artifacts[0].clone();
+    let too_deep = nested_scval(125, ScVal::U32(1));
+    over_limit.sequence[0].args_xdr = vec![sdkt_fuzz::artifact::encode_scval_xdr_hex(&too_deep)];
+    let err = over_limit.steps().unwrap_err();
+    assert!(
+        matches!(err, sdkt_fuzz::FuzzError::InvalidArtifact(_)),
+        "125 nested Vec levels must be FuzzError::InvalidArtifact, got {err:?}"
+    );
 }
 
 #[test]
