@@ -475,6 +475,88 @@ fn storage_diff_cli_pretty_output_displays_ledger_delta_and_network() {
 }
 
 #[test]
+fn storage_diff_cli_reports_new_entries_by_ttl() {
+    let dir = tempdir().unwrap();
+    let old_path = dir.path().join("old.json");
+    let added_path = dir.path().join("added.json");
+    let expiring_path = dir.path().join("expiring.json");
+
+    create_snapshot_file(&old_path, CONTRACT, &[]);
+    create_snapshot_file(
+        &added_path,
+        CONTRACT,
+        &[("newKey==", sdkt_storage::EXPIRING_SOON_LEDGERS)],
+    );
+    create_snapshot_file(&expiring_path, CONTRACT, &[("newKey==", 1_000)]);
+
+    let mut added_pretty = sdkt();
+    added_pretty
+        .args(["storage", "diff", "--old"])
+        .arg(&old_path)
+        .arg("--new")
+        .arg(&added_path);
+    let added_stdout =
+        String::from_utf8(added_pretty.assert().success().get_output().stdout.clone()).unwrap();
+    assert!(added_stdout.contains("Added entries (1):"));
+    assert!(added_stdout.contains("[added] key=newKey=="));
+    assert!(added_stdout.contains(&format!("(ttl={})", sdkt_storage::EXPIRING_SOON_LEDGERS)));
+
+    let mut added_json = sdkt();
+    added_json
+        .args(["storage", "diff", "--old"])
+        .arg(&old_path)
+        .arg("--new")
+        .arg(&added_path)
+        .args(["--extend-plan", "--format", "json"]);
+    let added_output = added_json.assert().success().get_output().stdout.clone();
+    let added_value: serde_json::Value = serde_json::from_slice(&added_output).unwrap();
+    assert_eq!(added_value["diff"]["entries"][0]["status"], "added");
+    assert!(added_value["diff"]["entries"][0]["old_ttl"].is_null());
+    assert_eq!(
+        added_value["diff"]["entries"][0]["new_ttl"],
+        sdkt_storage::EXPIRING_SOON_LEDGERS
+    );
+    assert_eq!(added_value["extend_plan"]["keys"], serde_json::json!([]));
+
+    let mut expiring_pretty = sdkt();
+    expiring_pretty
+        .args(["storage", "diff", "--old"])
+        .arg(&old_path)
+        .arg("--new")
+        .arg(&expiring_path);
+    let expiring_stdout = String::from_utf8(
+        expiring_pretty
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(expiring_stdout.contains("Expiring soon (1):"));
+    assert!(expiring_stdout.contains("[expiring] key=newKey=="));
+    assert!(!expiring_stdout.contains("Added entries"));
+
+    let mut expiring_json = sdkt();
+    expiring_json
+        .args(["storage", "diff", "--old"])
+        .arg(&old_path)
+        .arg("--new")
+        .arg(&expiring_path)
+        .args(["--extend-plan", "--format", "json"]);
+    let expiring_output = expiring_json.assert().success().get_output().stdout.clone();
+    let expiring_value: serde_json::Value = serde_json::from_slice(&expiring_output).unwrap();
+    assert_eq!(
+        expiring_value["diff"]["entries"][0]["status"],
+        "expiring_soon"
+    );
+    assert_eq!(
+        expiring_value["extend_plan"]["keys"],
+        serde_json::json!(["newKey=="])
+    );
+}
+
+#[test]
 fn storage_diff_cli_partial_context_missing_network_states_unknown() {
     let dir = tempdir().unwrap();
     let old_path = dir.path().join("old.json");
