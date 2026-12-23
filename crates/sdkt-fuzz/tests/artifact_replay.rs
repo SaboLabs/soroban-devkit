@@ -10,7 +10,7 @@ use sdkt_fuzz::{
     replay, replay_json, run_campaign_artifacts, CampaignInput, Classification, ExecutionStatus,
     Executor, Expected, ExpectedBehavior, FunctionCall, ReasonCode,
 };
-use soroban_env_host::xdr::ScVal;
+use soroban_env_host::xdr::{ScVal, ScVec};
 
 const COUNTER_WASM: &[u8] = include_bytes!("../../../crates/sdkt-cli/tests/fixtures/us_new.wasm");
 
@@ -414,6 +414,106 @@ fn corrupt_expected_state_entry_is_rejected() {
         err.to_string().contains("state entry"),
         "error must name the field: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #494: artifact XDR decoding is depth-bounded
+// ---------------------------------------------------------------------------
+
+/// Run `f` on a thread with a large stack. XDR encode/decode of deeply
+/// nested `ScVal`s is recursive; the default test-thread stack is too
+/// small for values near the depth bound.
+fn with_big_stack<F: FnOnce() + Send + 'static>(f: F) {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A `ScVal::Vec` nested `depth` levels around `innermost`.
+fn nested_scval(depth: usize, innermost: ScVal) -> ScVal {
+    let mut v = innermost;
+    for _ in 0..depth {
+        v = ScVal::Vec(Some(ScVec::try_from(vec![v]).unwrap()));
+    }
+    v
+}
+
+#[test]
+fn over_depth_sequence_argument_is_rejected() {
+    with_big_stack(|| {
+        let (_, artifacts) = campaign([44u8; 32]);
+        let mut art = artifacts[0].clone();
+
+        // 600 nested Vec levels exceeds the 500-depth bound shared with the
+        // generic `sdkt decode` path.
+        let deep = nested_scval(600, ScVal::U32(1));
+        art.sequence[0].args_xdr = vec![sdkt_fuzz::artifact::encode_scval_xdr_hex(&deep)];
+
+        // steps() must fail with an invalid-artifact error, not decode the
+        // value and not crash.
+        let err = art.steps().unwrap_err();
+        assert!(
+            matches!(err, sdkt_fuzz::FuzzError::InvalidArtifact(_)),
+            "over-depth argument must be FuzzError::InvalidArtifact, got {err:?}"
+        );
+
+        // Replay surfaces the same rejection.
+        let err = replay(&art, COUNTER_WASM).unwrap_err();
+        assert!(
+            matches!(err, sdkt_fuzz::ReplayError::InvalidArtifact(_)),
+            "over-depth argument must be ReplayError::InvalidArtifact, got {err:?}"
+        );
+    });
+}
+
+#[test]
+fn over_depth_expected_return_is_rejected() {
+    with_big_stack(|| {
+        let (_, artifacts) = campaign([45u8; 32]);
+        let mut art = artifacts[0].clone();
+
+        let deep = nested_scval(600, ScVal::U32(1));
+        art.expected.behavior = sdkt_fuzz::artifact::BehaviorSnapshot::Success {
+            expect_return: Some(sdkt_fuzz::artifact::encode_scval_xdr_hex(&deep)),
+        };
+
+        let err = art.expected().unwrap_err();
+        assert!(
+            matches!(err, sdkt_fuzz::FuzzError::InvalidArtifact(_)),
+            "over-depth expectation must be FuzzError::InvalidArtifact, got {err:?}"
+        );
+
+        let err = replay(&art, COUNTER_WASM).unwrap_err();
+        assert!(
+            matches!(err, sdkt_fuzz::ReplayError::InvalidArtifact(_)),
+            "over-depth expectation must be ReplayError::InvalidArtifact, got {err:?}"
+        );
+    });
+}
+
+#[test]
+fn within_depth_artifact_still_decodes_and_replays() {
+    with_big_stack(|| {
+        let (_, artifacts) = campaign([46u8; 32]);
+        let mut art = artifacts[0].clone();
+
+        // A value nested well under the bound still decodes.
+        let shallow = nested_scval(100, ScVal::U32(1));
+        art.sequence[0].args_xdr = vec![sdkt_fuzz::artifact::encode_scval_xdr_hex(&shallow)];
+        let steps = art.steps().expect("within-depth argument must decode");
+        assert_eq!(steps[0].args.len(), 1);
+
+        // And the untouched artifact still reproduces its finding.
+        let art = &artifacts[0];
+        let outcome = replay(art, COUNTER_WASM).expect("well-formed artifact still replays");
+        assert!(
+            outcome.is_reproduced(),
+            "unmodified artifact must still reproduce: {outcome:?}"
+        );
+    });
 }
 
 #[test]

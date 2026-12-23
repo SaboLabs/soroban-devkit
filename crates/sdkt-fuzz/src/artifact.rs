@@ -42,6 +42,12 @@ use crate::oracle::{Expected, ExpectedBehavior};
 /// guessing.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Nesting cap for XDR decoding of artifact payloads. Matches the default
+/// bound the generic `sdkt decode` path applies, so a user-supplied
+/// artifact cannot nest an `ScVal` deeply enough to exhaust the stack
+/// during replay.
+const MAX_XDR_DEPTH: u32 = 500;
+
 /// Serializable environment snapshot.
 ///
 /// Same shape as [`Environment`], so artifact and runtime model round-trip
@@ -708,10 +714,22 @@ pub(crate) fn xdr_hex<T: soroban_env_host::xdr::WriteXdr>(v: &T) -> String {
 }
 
 /// Decode a `ScVal` from lowercase-hex XDR.
+///
+/// Artifact payloads are user-supplied input, so decoding runs under
+/// [`MAX_XDR_DEPTH`] rather than `Limits::none()`: an over-depth value
+/// fails to decode and is rejected as an invalid artifact field, never
+/// silently accepted and never a stack-exhausting recursion.
 pub(crate) fn unhex_xdr(hex_str: &str) -> Option<soroban_env_host::xdr::ScVal> {
     use soroban_env_host::xdr::{Limits, ReadXdr};
     let bytes = unhex(hex_str)?;
-    soroban_env_host::xdr::ScVal::from_xdr(bytes.as_slice(), Limits::none()).ok()
+    soroban_env_host::xdr::ScVal::from_xdr(
+        bytes.as_slice(),
+        Limits {
+            depth: MAX_XDR_DEPTH,
+            len: bytes.len(),
+        },
+    )
+    .ok()
 }
 
 pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
