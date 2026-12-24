@@ -432,7 +432,9 @@ fn cli_replay_missing_artifact_is_exit_one() {
     .assert()
     .failure()
     .code(1)
-    .stderr(predicate::str::contains("artifact JSON could not be parsed"));
+    .stderr(predicate::str::contains(
+        "artifact JSON could not be parsed",
+    ));
 }
 
 #[test]
@@ -456,7 +458,9 @@ fn cli_replay_unsupported_schema_and_unknown_reason_and_mismatch_exit_one() {
     .assert()
     .failure()
     .code(1)
-    .stderr(predicate::str::contains("unsupported artifact schema_version"));
+    .stderr(predicate::str::contains(
+        "unsupported artifact schema_version",
+    ));
 
     // 2. Unknown reason_code -> exit 1.
     let mut bad_reason = base.clone();

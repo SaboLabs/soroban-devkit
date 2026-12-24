@@ -26,7 +26,7 @@ use sdkt_xdr::{json_args_to_base64, scval_from_base64};
 use stellar_xdr::ScVal;
 
 /// Error classification for `sdkt run`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RunCliError {
     /// Usage or validation error → exit 2.
     Usage(String),
@@ -34,7 +34,7 @@ pub enum RunCliError {
     StepFailed {
         step_id: String,
         message: String,
-        report: Option<ScenarioSummary>,
+        report: Option<Box<ScenarioSummary>>,
     },
 }
 
@@ -180,10 +180,7 @@ fn resolve_scenario_contract(
         return lookup_alias(alias, network_key, record_path);
     }
     // Stellar contract StrKeys start with 'C' and are 56 base32 characters.
-    if raw.starts_with('C')
-        && raw.len() == 56
-        && raw.chars().all(|c| c.is_ascii_alphanumeric())
-    {
+    if raw.starts_with('C') && raw.len() == 56 && raw.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Ok(crate::ResolvedContractRef {
             contract_id: raw.to_string(),
             alias: None,
@@ -254,11 +251,10 @@ fn validate_placeholder_expr(
             "step '{step_id}': references unknown or not-yet-executed step '{ref_id}' in '${{{expr}}}'"
         ));
     };
-    let valid_field = match (ref_kind, field) {
-        (StepKind::Call, "result") => true,
-        (StepKind::Invoke, "tx_hash") => true,
-        _ => false,
-    };
+    let valid_field = matches!(
+        (ref_kind, field),
+        (StepKind::Call, "result") | (StepKind::Invoke, "tx_hash")
+    );
     if !valid_field {
         let kind_name = match ref_kind {
             StepKind::Call => "call",
@@ -333,18 +329,14 @@ pub fn substitute_placeholders(
 }
 
 /// Parse and validate a scenario TOML string (without network I/O).
-pub fn parse_and_validate_scenario(
+fn parse_and_validate_scenario(
     toml_text: &str,
     scenario_path: &Path,
     network_key: &str,
     deployment_record_path: &Path,
 ) -> Result<Vec<ValidatedStep>, String> {
-    let parsed: ScenarioFile = toml::from_str(toml_text).map_err(|e| {
-        format!(
-            "cannot parse scenario '{}': {e}",
-            scenario_path.display()
-        )
-    })?;
+    let parsed: ScenarioFile = toml::from_str(toml_text)
+        .map_err(|e| format!("cannot parse scenario '{}': {e}", scenario_path.display()))?;
     if parsed.steps.is_empty() {
         return Err(format!(
             "scenario '{}' has no [[steps]] entries",
@@ -473,7 +465,10 @@ pub fn scval_to_json_value(val: &ScVal) -> Value {
     }
 }
 
-fn evaluate_assertions(assertions: &[StepAssertion], output: &Value) -> (bool, Vec<AssertionOutcome>) {
+fn evaluate_assertions(
+    assertions: &[StepAssertion],
+    output: &Value,
+) -> (bool, Vec<AssertionOutcome>) {
     let mut all_passed = true;
     let mut outcomes = Vec::with_capacity(assertions.len());
     for a in assertions {
@@ -496,10 +491,7 @@ fn evaluate_assertions(assertions: &[StepAssertion], output: &Value) -> (bool, V
                 Some(actual) if actual == want_eq => {}
                 Some(actual) => {
                     passed = false;
-                    reasons.push(format!(
-                        "expected {want_eq} at '{}', got {actual}",
-                        a.path
-                    ));
+                    reasons.push(format!("expected {want_eq} at '{}', got {actual}", a.path));
                 }
                 None => {
                     passed = false;
@@ -554,10 +546,7 @@ fn print_summary(summary: &ScenarioSummary, fmt: RunFormat) {
                     StepKind::Call => "call",
                     StepKind::Invoke => "invoke",
                 };
-                println!(
-                    "Step [{}] ({kind_str}): {}",
-                    step.id, step.status
-                );
+                println!("Step [{}] ({kind_str}): {}", step.id, step.status);
                 println!("  Contract: {}", step.contract);
                 if let Some(alias) = &step.alias {
                     println!("  Alias:    @{alias}");
@@ -627,11 +616,8 @@ pub async fn run_scenario(
                 crate::validate_poll_pair(timeout, interval).map_err(RunCliError::Usage)?;
             }
         }
-        let network_is_explicit = crate::network_is_explicit(
-            &net.rpc_url,
-            &net.network_passphrase,
-            &net.network_profile,
-        );
+        let network_is_explicit =
+            crate::network_is_explicit(&net.rpc_url, &net.network_passphrase, &net.network_profile);
         if let Err(e) = sdkt_core::guard_mutating_network(&network_config, network_is_explicit) {
             return Err(RunCliError::Usage(e.to_string()));
         }
@@ -681,7 +667,7 @@ pub async fn run_scenario(
                 return Err(RunCliError::StepFailed {
                     step_id,
                     message: err_msg,
-                    report: Some(summary),
+                    report: Some(Box::new(summary)),
                 });
             }
         };
@@ -787,8 +773,7 @@ pub async fn run_scenario(
 
             let mut assertion_outcomes = Vec::new();
             if !dry_run {
-                let (passed, outcomes_list) =
-                    evaluate_assertions(&step.raw.assertions, &recorded);
+                let (passed, outcomes_list) = evaluate_assertions(&step.raw.assertions, &recorded);
                 assertion_outcomes = outcomes_list;
                 if !passed {
                     let failed_msg = assertion_outcomes
@@ -845,8 +830,7 @@ pub async fn run_scenario(
             let identity_store = match sdkt_storage::IdentityStore::new() {
                 Ok(s) => s,
                 Err(e) => {
-                    let err_msg =
-                        format!("step '{step_id}': failed to access identity store: {e}");
+                    let err_msg = format!("step '{step_id}': failed to access identity store: {e}");
                     return fail_step(
                         scenario_label,
                         dry_run,
@@ -984,8 +968,7 @@ pub async fn run_scenario(
                 );
             }
 
-            let (passed, assertion_outcomes) =
-                evaluate_assertions(&step.raw.assertions, &recorded);
+            let (passed, assertion_outcomes) = evaluate_assertions(&step.raw.assertions, &recorded);
             if !passed {
                 let failed_msg = assertion_outcomes
                     .iter()
@@ -1080,7 +1063,7 @@ fn fail_step(
     Err(RunCliError::StepFailed {
         step_id,
         message: err_msg,
-        report: Some(summary),
+        report: Some(Box::new(summary)),
     })
 }
 

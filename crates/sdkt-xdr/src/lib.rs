@@ -36,8 +36,9 @@ pub use builder::{
     build_invoke_transaction_with_data, build_restore_footprint_tx, build_upload_wasm_tx,
     build_upload_wasm_tx_with_data, decode_account_id, decode_contract_id, decode_ledger_key,
     derive_contract_id, memo_id, memo_text, merge_footprint_keys, parse_scval_args,
-    parse_soroban_transaction_data, CreateContractParams, CreateContractV2Params,
-    ExtendFootprintParams, InvokeTransactionParams, RestoreFootprintParams, UploadWasmParams,
+    parse_soroban_authorization_entries, parse_soroban_transaction_data, CreateContractParams,
+    CreateContractV2Params, ExtendFootprintParams, InvokeTransactionParams, RestoreFootprintParams,
+    UploadWasmParams,
 };
 pub use envelope::{decode_envelope, render_scval, view_envelope, EnvelopeView};
 pub use fee_bump::{wrap_fee_bump, FeeBumpError, FeeBumpResult, FeeBumpWrapParams};
