@@ -161,12 +161,14 @@ jobs:
           fi
           if command -v shasum &> /dev/null; then
             shasum -a 256 "$BIN" > sdkt.sha256
+            shasum -a 256 -c sdkt.sha256
           else
             sha256sum "$BIN" > sdkt.sha256
+            sha256sum -c sdkt.sha256
           fi
-          # Standalone per-target checksum asset for release verification.
-          cp sdkt.sha256 "sdkt-${{ matrix.target }}.sha256"
           cd -
+          # Keep the standalone checksum at the workspace root for upload-artifact.
+          cp "target/${{ matrix.target }}/release/sdkt.sha256" "sdkt-${{ matrix.target }}.sha256"
 
       - name: Package (Unix)
         if: matrix.os != 'windows-latest'
@@ -207,13 +209,56 @@ jobs:
           # by default, so [System.IO.Compression.ZipFile] is unresolved without
           # this explicit assembly load (pwsh 7 loads it implicitly).
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = Get-Content "sdkt-${{ env.TARGET }}.zip" -Raw
-          $entries = [System.IO.Compression.ZipFile]::OpenRead("sdkt-${{ env.TARGET }}.zip").Entries.Name
+          $archive = [System.IO.Compression.ZipFile]::OpenRead("sdkt-${{ env.TARGET }}.zip")
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $archive.Dispose()
+          }
           Write-Host "Contents of sdkt-${{ env.TARGET }}.zip:"
           $entries | ForEach-Object { Write-Host "  $_" }
-          if ($entries -notcontains "sdkt.exe") { Write-Error "FAIL: sdkt.exe missing from zip"; exit 1 }
-          if ($entries -notcontains "sdkt.sha256") { Write-Error "FAIL: sdkt.sha256 missing from zip"; exit 1 }
-          Write-Host "OK: zip contains sdkt.exe and sdkt.sha256"
+          if ($entries.Count -ne 2 -or $entries -notcontains "sdkt.exe" -or $entries -notcontains "sdkt.sha256") {
+            Write-Error "FAIL: zip must contain exactly sdkt.exe and sdkt.sha256"; exit 1
+          }
+          Write-Host "OK: zip contains exactly sdkt.exe and sdkt.sha256"
+        env:
+          TARGET: ${{ matrix.target }}
+
+      - name: Smoke test extracted Windows ZIP
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          $extractPath = Join-Path $env:RUNNER_TEMP ("sdkt-windows-smoke-" + [guid]::NewGuid().ToString("N"))
+          Expand-Archive -LiteralPath "sdkt-${{ env.TARGET }}.zip" -DestinationPath $extractPath
+          $exe = Join-Path $extractPath "sdkt.exe"
+          $checksumFile = Join-Path $extractPath "sdkt.sha256"
+
+          $checksumLine = (Get-Content $checksumFile -Raw).Trim()
+          if ($checksumLine -notmatch '^([0-9a-fA-F]{64})\s+\*?sdkt\.exe$') {
+            throw "FAIL: checksum file does not describe sdkt.exe: $checksumLine"
+          }
+          $expectedHash = $Matches[1].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "FAIL: sdkt.exe SHA-256 mismatch (expected $expectedHash, got $actualHash)"
+          }
+          Write-Host "OK: extracted sdkt.exe matches its published checksum"
+
+          $versionOutput = (& $exe --version) -join ""
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: extracted sdkt.exe --version exited $LASTEXITCODE" }
+          $expectedVersion = '${{ github.ref_name }}' -replace '^v', ''
+          if ($versionOutput -notmatch '^sdkt\s+(\S+)$') {
+            throw "FAIL: extracted binary version '$versionOutput' does not match release tag '$expectedVersion'"
+          }
+          if ($Matches[1] -ne $expectedVersion) {
+            throw "FAIL: extracted binary version '$versionOutput' does not match release tag '$expectedVersion'"
+          }
+          Write-Host "OK: extracted binary version matches release tag $expectedVersion"
+
+          $fixture = Join-Path $env:GITHUB_WORKSPACE "crates/sdkt-cli/tests/fixtures/us_old.wasm"
+          & $exe wasm inspect $fixture
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: extracted binary could not inspect the offline fixture" }
+          Write-Host "OK: extracted binary inspected the offline fixture"
         env:
           TARGET: ${{ matrix.target }}
 
@@ -235,6 +280,10 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Verify Windows release files are present
+        run: |
+          test -f artifacts/sdkt-x86_64-pc-windows-msvc.zip
+          test -f artifacts/sdkt-x86_64-pc-windows-msvc.sha256
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
