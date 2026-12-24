@@ -10,6 +10,8 @@
 //! (current) one and classifies each entry as:
 //! - [`DiffStatus::Removed`]  — entry present in old, absent in new (expired or
 //!   otherwise gone).
+//! - [`DiffStatus::Added`] — entry present only in the new snapshot and not
+//!   below the expiring-soon threshold.
 //! - [`DiffStatus::ExpiringSoon`] — entry still live in new but with a TTL below
 //!   [`EXPIRING_SOON_LEDGERS`] (≈ 1 day).
 //! - [`DiffStatus::Unchanged`] — entry live and above the threshold.
@@ -21,7 +23,7 @@
 //!
 //! # Guarantees
 //! - No RPC mutation methods are called in this module.
-//! - An empty diff (no removed or expiring entries) produces an [`ExtendPlan`]
+//! - A diff with no removed or expiring entries produces an [`ExtendPlan`]
 //!   with an empty key list and exits cleanly.
 
 use crate::error::StorageError;
@@ -151,6 +153,10 @@ pub enum DiffStatus {
     /// Entry was present in the old snapshot but is absent in the new one.
     /// This means it expired or was otherwise removed from the ledger.
     Removed,
+    /// Entry is present only in the new snapshot and its TTL is at or above
+    /// [`EXPIRING_SOON_LEDGERS`]. Informational; it is not actionable for TTL
+    /// extension.
+    Added,
     /// Entry is still live in the new snapshot but its TTL is below
     /// [`EXPIRING_SOON_LEDGERS`].  Action is recommended before it expires.
     ExpiringSoon,
@@ -171,8 +177,8 @@ pub struct DiffEntry {
     pub label: Option<String>,
     /// How this entry changed between the two snapshots.
     pub status: DiffStatus,
-    /// TTL in the old snapshot (`None` for entries that are `Removed` and were
-    /// not observed at the new point in time).
+    /// TTL in the old snapshot (`None` for new-only entries and entries that
+    /// were `Removed` and not observed at the new point in time).
     pub old_ttl: Option<u32>,
     /// TTL in the new snapshot (`None` for `Removed` entries).
     pub new_ttl: Option<u32>,
@@ -233,11 +239,15 @@ impl SnapshotDiff {
 /// follows:
 ///
 /// 1. Every key in the old snapshot that is absent in the new snapshot →
+///    [`DiffStatus::Removed`].
 /// 2. If capture ledgers are recorded in both snapshots, old TTLs are normalized
 ///    by the ledger delta for side-by-side comparison.
 /// 3. Every live entry in the new snapshot whose remaining TTL is below
 ///    [`EXPIRING_SOON_LEDGERS`] → [`DiffStatus::ExpiringSoon`].
-/// 4. All other live entries present in the new snapshot → [`DiffStatus::Unchanged`].
+/// 4. A new-only live entry at or above [`EXPIRING_SOON_LEDGERS`] →
+///    [`DiffStatus::Added`].
+/// 5. All other live entries present in both snapshots are classified as
+///    [`DiffStatus::Unchanged`] or [`DiffStatus::ValueChanged`].
 ///
 /// If differing networks are recorded in the snapshots, the diff is rejected
 /// with [`StorageError::NetworkMismatch`].
@@ -379,7 +389,7 @@ pub fn diff_snapshots(
             let status = if new_ttl < EXPIRING_SOON_LEDGERS {
                 DiffStatus::ExpiringSoon
             } else {
-                DiffStatus::Unchanged
+                DiffStatus::Added
             };
             entries.push(DiffEntry {
                 key: key.to_string(),
@@ -826,6 +836,34 @@ mod tests {
         let diff = diff_snapshots(&old, &new).unwrap();
         // Exactly at threshold → Unchanged (strict less-than in the check).
         assert_eq!(diff.entries[0].status, DiffStatus::Unchanged);
+    }
+
+    #[test]
+    fn diff_new_entry_at_threshold_is_added_and_not_actionable() {
+        let old = snap(vec![]);
+        let new = snap(vec![("newKey", EXPIRING_SOON_LEDGERS)]);
+        let diff = diff_snapshots(&old, &new).unwrap();
+
+        assert_eq!(diff.entries.len(), 1);
+        assert_eq!(diff.entries[0].status, DiffStatus::Added);
+        assert_eq!(diff.entries[0].old_ttl, None);
+        assert_eq!(diff.entries[0].new_ttl, Some(EXPIRING_SOON_LEDGERS));
+        assert_eq!(diff.actionable().count(), 0);
+        assert!(derive_extend_plan(&diff).keys.is_empty());
+    }
+
+    #[test]
+    fn diff_new_entry_below_threshold_remains_expiring_and_actionable() {
+        let old = snap(vec![]);
+        let new = snap(vec![("newKey", EXPIRING_SOON_LEDGERS - 1)]);
+        let diff = diff_snapshots(&old, &new).unwrap();
+
+        assert_eq!(diff.entries.len(), 1);
+        assert_eq!(diff.entries[0].status, DiffStatus::ExpiringSoon);
+        assert_eq!(diff.entries[0].old_ttl, None);
+        assert_eq!(diff.entries[0].new_ttl, Some(EXPIRING_SOON_LEDGERS - 1));
+        assert_eq!(diff.actionable().count(), 1);
+        assert_eq!(derive_extend_plan(&diff).keys, vec!["newKey".to_string()]);
     }
 
     #[test]
