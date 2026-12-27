@@ -191,6 +191,9 @@ combined.
    | macOS (Apple Silicon) | `sdkt-aarch64-apple-darwin.tar.gz` |
    | Windows (x86_64) | `sdkt-x86_64-pc-windows-msvc.zip` |
 
+   The Windows x86_64 ZIP was introduced in an earlier release; older versions
+   (prior to the v2.6 series) do not include a Windows release asset.
+
 2. Extract and run:
 
    **Linux/macOS:**
@@ -204,11 +207,20 @@ combined.
    ```
 
    **Windows:** download `sdkt-x86_64-pc-windows-msvc.zip` from the
-   GitHub Release, then extract and run (PowerShell):
+   GitHub Release, then extract and verify
+   the executable checksum before running it (PowerShell):
 
    ```powershell
-   Expand-Archive -Path sdkt-x86_64-pc-windows-msvc.zip -DestinationPath .
-   .\sdkt.exe --version
+   $dest = Join-Path $env:TEMP "sdkt-install"
+   New-Item -ItemType Directory -Force -Path $dest | Out-Null
+   Expand-Archive -Path sdkt-x86_64-pc-windows-msvc.zip -DestinationPath $dest -Force -ErrorAction Stop
+   $expected = (Get-Content (Join-Path $dest "sdkt.sha256") -Raw).Trim().Split(' ')[0]
+   $actual = (Get-FileHash (Join-Path $dest "sdkt.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+   if ($actual -ne $expected) {
+       throw "sdkt.exe SHA-256 mismatch: expected $expected, got $actual"
+   } else {
+       & (Join-Path $dest "sdkt.exe") --version
+   }
    ```
 
    Add the folder containing `sdkt.exe` to your `PATH` (System Properties →
