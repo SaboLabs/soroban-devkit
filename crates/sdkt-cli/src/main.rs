@@ -4521,6 +4521,11 @@ fn print_diff_pretty(diff: &sdkt_storage::SnapshotDiff) {
         .iter()
         .filter(|e| e.status == DiffStatus::Removed)
         .collect();
+    let added: Vec<_> = diff
+        .entries
+        .iter()
+        .filter(|e| e.status == DiffStatus::Added)
+        .collect();
     let expiring: Vec<_> = diff
         .entries
         .iter()
@@ -4575,6 +4580,19 @@ fn print_diff_pretty(diff: &sdkt_storage::SnapshotDiff) {
             );
         }
     }
+    if !added.is_empty() {
+        println!("\nAdded entries ({}):", added.len());
+        for e in &added {
+            println!(
+                "  [added] key={}{} (ttl={})",
+                e.key,
+                e.label
+                    .as_ref()
+                    .map_or(String::new(), |l| format!(" label={l}")),
+                e.new_ttl.map_or("?".to_string(), |t| t.to_string())
+            );
+        }
+    }
     if !value_changed.is_empty() {
         println!("\nValue changed ({}):", value_changed.len());
         for e in &value_changed {
@@ -4617,7 +4635,11 @@ fn print_diff_pretty(diff: &sdkt_storage::SnapshotDiff) {
             );
         }
     }
-    if unchanged.is_empty() && removed.is_empty() && expiring.is_empty() && value_changed.is_empty()
+    if unchanged.is_empty()
+        && removed.is_empty()
+        && added.is_empty()
+        && expiring.is_empty()
+        && value_changed.is_empty()
     {
         println!("  (no entries)");
     }
