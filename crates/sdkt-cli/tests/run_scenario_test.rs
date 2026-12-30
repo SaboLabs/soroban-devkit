@@ -31,9 +31,11 @@ fn sdkt_isolated(dir: &std::path::Path) -> Command {
     cmd
 }
 
-fn generate_default_identity(dir: &std::path::Path) {
+fn generate_runner_identity(dir: &std::path::Path) {
+    // "default" is a reserved sentinel, not a real identity name; the invoke
+    // step references this named identity explicitly.
     sdkt_isolated(dir)
-        .args(["identity", "generate", "default"])
+        .args(["identity", "generate", "runner"])
         .assert()
         .success();
 }
@@ -112,7 +114,7 @@ fn mock_rpc_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) 
 #[test]
 fn run_two_step_call_feeds_invoke_against_stubbed_rpc() {
     let dir = tempdir().unwrap();
-    generate_default_identity(dir.path());
+    generate_runner_identity(dir.path());
     let (rpc_url, seen) = mock_rpc_server();
 
     let scenario_path = dir.path().join("scenario.toml");
@@ -135,6 +137,7 @@ id = "apply_val"
 kind = "invoke"
 contract = "{VALID_CONTRACT}"
 function = "set_value"
+identity = "runner"
 args = ["u32:${{steps.read_val.result}}"]
 
 [[steps.assert]]

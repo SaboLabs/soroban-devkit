@@ -439,8 +439,8 @@ pub fn run_replay(artifact: &str, wasm: &str, format: &str) -> Result<bool, Repl
         artifact: std::path::PathBuf::from(artifact),
         wasm: std::path::PathBuf::from(wasm),
     };
-    let outcome = sdkt_fuzz::run_replay(&options)
-        .map_err(|e| ReplayCliError::Runtime(e.to_string()))?;
+    let outcome =
+        sdkt_fuzz::run_replay(&options).map_err(|e| ReplayCliError::Runtime(e.to_string()))?;
     let artifact_doc = sdkt_fuzz::load_artifact(std::path::Path::new(artifact)).ok();
     print_replay(
         &outcome,

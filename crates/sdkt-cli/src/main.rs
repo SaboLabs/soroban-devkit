@@ -27,7 +27,7 @@ use sdkt_xdr::{
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Duration;
 
@@ -1393,9 +1393,6 @@ enum TxAction {
         /// result decoding. Mutually exclusive with `--abi`.
         #[arg(long, value_name = "CONTRACT_ID")]
         abi_contract: Option<String>,
-        /// Decode and display required authorization entries from the simulation
-        #[arg(long)]
-        show_auths: bool,
     },
     /// Build a Soroban transaction envelope XDR
     ///
@@ -17342,10 +17339,12 @@ fn format_sc_address(addr: &stellar_xdr::ScAddress) -> String {
     match addr {
         stellar_xdr::ScAddress::Account(pk) => match &pk.0 {
             stellar_xdr::PublicKey::PublicKeyTypeEd25519(u) => {
-                stellar_strkey::ed25519::PublicKey(u.0).to_string()
+                format!("{}", stellar_strkey::ed25519::PublicKey(u.0))
             }
         },
-        stellar_xdr::ScAddress::Contract(c) => stellar_strkey::Contract(c.0 .0).to_string(),
+        stellar_xdr::ScAddress::Contract(c) => {
+            format!("{}", stellar_strkey::Contract(c.0 .0))
+        }
         other => format!("{other:?}"),
     }
 }
@@ -17356,6 +17355,13 @@ fn summarize_auth_entry(entry: &stellar_xdr::SorobanAuthorizationEntry) -> Simul
     let (credential, address) = match &entry.credentials {
         SorobanCredentials::SourceAccount => ("source-account", None),
         SorobanCredentials::Address(creds) => ("address", Some(format_sc_address(&creds.address))),
+        SorobanCredentials::AddressV2(creds) => {
+            ("address-v2", Some(format_sc_address(&creds.address)))
+        }
+        SorobanCredentials::AddressWithDelegates(creds) => (
+            "address-with-delegates",
+            Some(format_sc_address(&creds.address_credentials.address)),
+        ),
     };
 
     let (contract, function) = match &entry.root_invocation.function {
@@ -17363,9 +17369,10 @@ fn summarize_auth_entry(entry: &stellar_xdr::SorobanAuthorizationEntry) -> Simul
             format_sc_address(&args.contract_address),
             args.function_name.to_utf8_string_lossy(),
         ),
-        SorobanAuthorizedFunction::CreateContractHostFn(_) => {
-            ("<create-contract>".to_string(), "create_contract".to_string())
-        }
+        SorobanAuthorizedFunction::CreateContractHostFn(_) => (
+            "<create-contract>".to_string(),
+            "create_contract".to_string(),
+        ),
         SorobanAuthorizedFunction::CreateContractV2HostFn(_) => (
             "<create-contract-v2>".to_string(),
             "create_contract_v2".to_string(),
